@@ -317,6 +317,10 @@ export class StateRepository {
     });
   }
 
+  public getPrismaClient(): PrismaClient {
+    return this.prisma;
+  }
+
   public async disconnect(): Promise<void> {
     await this.prisma.$disconnect();
   }
