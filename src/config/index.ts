@@ -44,11 +44,15 @@ export const EnvSchema = z.object({
   PRICE_DRIFT_LOWER_THRESHOLD: z.coerce.number().default(0.15),
   PRICE_DRIFT_COOLDOWN_MINS: z.coerce.number().int().default(38),
 
-  // Grilla Asimétrica & Compounding Continuo
+  // Grilla Asimétrica & Compounding Seguro (congelado por defecto hasta validar WAC en producción)
+  ENABLE_COMPOUNDING: z
+    .string()
+    .transform((val) => val.toLowerCase() === 'true')
+    .default('false'),
   ENABLE_CONTINUOUS_COMPOUNDING: z
     .string()
     .transform((val) => val.toLowerCase() === 'true')
-    .default('true'),
+    .default('false'),
   TAKE_PROFIT_MULTIPLIER: z.coerce.number().default(1.8),
   BUY_CAPITAL_WEIGHT: z.coerce.number().default(0.52),
 
@@ -70,6 +74,15 @@ export const EnvSchema = z.object({
     .transform((val) => val.toLowerCase() === 'true')
     .default('false'),
   REGIME_THRESHOLD_PCT: z.coerce.number().default(1.09),
+
+  // Guardián Global de Rebalanceo (Anti-Churning Persistente + Histéresis)
+  GLOBAL_REBALANCE_COOLDOWN_MINS: z.coerce.number().int().default(120),
+  REBALANCE_MIN_HYSTERESIS_PCT: z.coerce.number().default(0.015),
+
+  // Blindaje Universal de Costo (Cost-Floor Guard & WAC Inicial)
+  MIN_SELL_MARGIN_PCT: z.coerce.number().default(0.004),
+  INITIAL_BTC_QTY: z.coerce.number().default(0),
+  INITIAL_BTC_AVG_COST: z.coerce.number().default(0),
 
   // Parámetros de Riesgo y Blindaje de Capital
   MAX_ORDER_VALUE_USD: z

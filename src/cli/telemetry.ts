@@ -170,21 +170,34 @@ export async function runTelemetry(isWatch: boolean = false, args: string[] = []
     console.log(`${bold(cyan('🛸 TELEMETRÍA CUANTITATIVA — BTC/USDT SPOT'))}               ${gray(nowStr)}`);
     console.log(SEPARATOR);
 
-    // SECCIÓN 1: KPIS PRINCIPALES
+    // SECCIÓN 1: KPIS PRINCIPALES (CONTABILIDAD WAC REAL)
     console.log(
       `🪙 ${bold('SPOT BTC:')} ${yellow('$' + eq.spotBtcPrice.toLocaleString('en-US', { minimumFractionDigits: 2 }) + ' USD')}  │  💰 ${bold('TOTAL EN BINANCE:')} ${green('$' + eq.totalEquityUsd.toLocaleString('en-US', { minimumFractionDigits: 2 }) + ' USD')}`
     );
-    const profitRoiStr = eq.injectedBaseCapital > 0
-      ? `(+${((eq.netRealizedTradingProfit / eq.injectedBaseCapital) * 100).toFixed(1)}% ROI)`
-      : '(+0.0% ROI)';
+    const profitRoiPct = eq.injectedBaseCapital > 0
+      ? (eq.netRealizedTradingProfit / eq.injectedBaseCapital) * 100
+      : 0;
+    const profitRoiStr = `(${profitRoiPct >= 0 ? '+' : ''}${profitRoiPct.toFixed(1)}% ROI)`;
     const profitValFmt = eq.netRealizedTradingProfit >= 0
       ? green('+$' + eq.netRealizedTradingProfit.toFixed(2) + ' USD')
       : red('-$' + Math.abs(eq.netRealizedTradingProfit).toFixed(2) + ' USD');
     console.log(
-      `📥 ${bold('INYECCIÓN BASE:')} ${blue('$' + eq.injectedBaseCapital.toFixed(2) + ' USD')}  │  📈 ${bold('VALOR GENERADO:')} ${profitValFmt} ${gray(profitRoiStr)}`
+      `📥 ${bold('CAPITAL INYECTADO:')} ${blue('$' + eq.injectedBaseCapital.toFixed(2) + ' USD')}  │  📈 ${bold('PROFIT REALIZADO NETO (WAC):')} ${profitValFmt} ${gray(profitRoiStr)}`
     );
     console.log(
-      `🏛️ ${bold('BOOK VALUE:')} ${cyan('$' + eq.systemBookValueUsd.toFixed(2) + ' USD')}  │  🎯 ${bold('RETORNO DE CICLO:')} ${yellow(cycleRangeStr)} ${gray('(≥ $' + eq.systemBookValueUsd.toFixed(0) + ' USD)')}`
+      `   ${gray(`↳ Bruto WAC: ${eq.grossRealizedTradingProfit >= 0 ? '+' : '-'}$${Math.abs(eq.grossRealizedTradingProfit).toFixed(2)} USD │ Fees Reales: -$${eq.totalRealizedFeesUsd.toFixed(2)} USD`)}`
+    );
+    const floatingFmt = eq.unrealizedFloatingProfit >= 0
+      ? green('+$' + eq.unrealizedFloatingProfit.toFixed(2) + ' USD')
+      : red('-$' + Math.abs(eq.unrealizedFloatingProfit).toFixed(2) + ' USD');
+    const driftFmt = eq.hasReconciliationDriftAlert
+      ? red(`⚠️ ${eq.reconciliationDriftUsd >= 0 ? '+' : '-'}$${Math.abs(eq.reconciliationDriftUsd).toFixed(2)} USD`)
+      : green(`✓ ${eq.reconciliationDriftUsd >= 0 ? '+' : '-'}$${Math.abs(eq.reconciliationDriftUsd).toFixed(2)} USD`);
+    console.log(
+      `📊 ${bold('PNL FLOTANTE REAL:')} ${floatingFmt} ${gray(`(Avg Cost BTC: $${eq.avgBtcCostUsd.toFixed(2)})`)}  │  ⚖️ ${bold('DRIFT:')} ${driftFmt}`
+    );
+    console.log(
+      `🏛️ ${bold('BOOK VALUE:')} ${cyan('$' + eq.systemBookValueUsd.toFixed(2) + ' USD')}  │  🎯 ${bold('RETORNO DE CICLO:')} ${yellow(cycleRangeStr)}`
     );
     console.log(
       `📅 ${bold('FILTRO:')} ${cyan('[' + periodLabel + ']')}   │  📊 ${bold('VOLUMEN:')} $${totalPeriodVolume.toFixed(0)} USD  │  🔢 ${bold('TRADES:')} ${totalPeriodTrades}`

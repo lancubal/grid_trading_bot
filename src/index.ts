@@ -16,6 +16,9 @@ import { CircuitBreaker } from './core/circuitBreaker';
 import { FomoGuard } from './core/fomoGuard';
 import { PriceDriftGuard } from './core/priceDriftGuard';
 import { AutoBnbFeeManager } from './core/autoBnbFeeManager';
+import { WacTracker, classifyRebalanceOrders, convertFeeToUsd } from './core/wacTracker';
+import { RebalanceGuard, RebalanceTriggerSource } from './core/rebalanceGuard';
+import { computeEffectiveGridCapital } from './core/compoundingPolicy';
 import { setupDailyReportCron } from './cron/dailyReport';
 import { OHLCV } from './backtest/backtester';
 
@@ -57,6 +60,30 @@ async function main() {
 
   // Consultar si existe un capital dinámico configurado en la BD
   const repository = new StateRepository();
+
+  // Hidratar Costo Promedio Ponderado (WAC) real del inventario para Cost-Floor Guard
+  const wacTracker = new WacTracker(undefined, env.MIN_SELL_MARGIN_PCT);
+  const historicalTradesForWac = await repository.getAllFilledTradesForWac().catch(() => []);
+  const wacBootState = wacTracker.hydrateFromTrades(
+    historicalTradesForWac,
+    550,
+    env.INITIAL_BTC_QTY,
+    env.INITIAL_BTC_AVG_COST
+  );
+  console.log(
+    `[COST-GUARD] 🛡️ WAC Tracker hidratado (${historicalTradesForWac.length} trades): Inventario=${wacBootState.btcQty.toFixed(6)} BTC | WAC=$${wacBootState.avgCostUsd.toFixed(2)} | CostFloor=$${wacTracker.getCostFloor().toFixed(2)} (+${(env.MIN_SELL_MARGIN_PCT * 100).toFixed(2)}%)`
+  );
+
+  // Guardián Global de Rebalanceo (Cooldown persistente en PostgreSQL + Histéresis)
+  const rebalanceGuard = new RebalanceGuard(
+    env.GLOBAL_REBALANCE_COOLDOWN_MINS,
+    env.REBALANCE_MIN_HYSTERESIS_PCT,
+    repository
+  );
+  const lastRebalTs = await rebalanceGuard.hydrate();
+  console.log(
+    `[RebalanceGuard] 🛡️ Cooldown global cargado: ${env.GLOBAL_REBALANCE_COOLDOWN_MINS}m | Histéresis mínima: ${(env.REBALANCE_MIN_HYSTERESIS_PCT * 100).toFixed(2)}% | Último rebalanceo: ${lastRebalTs > 0 ? new Date(lastRebalTs).toISOString() : 'Nunca'}`
+  );
   const dbInvestment = await repository.getBotConfig('GRID_INVESTMENT');
   const rawGridConfig = getGridConfigFromEnv(env);
 
@@ -178,7 +205,13 @@ async function main() {
   const matchingEngine = new LocalMatchingEngine(repository, systemBus);
 
   // Función reutilizable de Rebalance de Grilla
-  const performGridRebalance = async (newAtr: Decimal, targetPrice?: Decimal, isDropRecenter: boolean = false) => {
+  const performGridRebalance = async (
+    newAtr: Decimal,
+    targetPrice?: Decimal,
+    isDropRecenter: boolean = false,
+    trigger: RebalanceTriggerSource = 'ATR',
+    isEmergency: boolean = false
+  ) => {
     if (circuitBreaker.getStatus().isTripped) {
       console.warn(`[Rebalance Suspended] 🛑 Re-ajuste por volatilidad ATR pausado temporalmente por Cortacircuitos activo.`);
       return;
@@ -186,7 +219,26 @@ async function main() {
 
     const latestTicker = await exchangeAdapter.fetchTicker(symbol);
     const centerPrice = targetPrice ?? latestTicker.last;
-    const highestGridLevel = gridManager.getConfig().upperPrice;
+    const currentGridCfg = gridManager.getConfig();
+    const highestGridLevel = currentGridCfg.upperPrice;
+
+    // Evaluar Cooldown Global persistente + Histéresis mínima (anti-churning)
+    const proposedRange = Math.max(
+      env.MIN_GRID_RANGE_USD.toNumber(),
+      Math.min(env.MAX_GRID_RANGE_USD.toNumber(), newAtr.toNumber() * env.ATR_MULTIPLIER * 2)
+    );
+    const guardCheck = rebalanceGuard.evaluate({
+      trigger,
+      currentLower: currentGridCfg.lowerPrice.toNumber(),
+      currentUpper: currentGridCfg.upperPrice.toNumber(),
+      proposedCenter: centerPrice.toNumber(),
+      proposedRange,
+      isEmergency,
+    });
+    if (!guardCheck.allowed) {
+      console.warn(guardCheck.reason);
+      return;
+    }
 
     // Evaluaciones de Bloqueo FOMO (Escudo Anti-Comprar la Cima de un Pump)
     const fomoCheck = fomoGuard.checkFomoRisk(centerPrice, highestGridLevel);
@@ -195,38 +247,56 @@ async function main() {
       return;
     }
 
-    console.log(`\n[Rebalance Trigger] ⚡ Re-ajustando grilla en torno al precio $${centerPrice.toFixed(2)} USD (ATR: $${newAtr.toFixed(2)} USD | isDropRecenter: ${isDropRecenter})...`);
+    // Registrar timestamp global inmediatamente en BD para prevenir disparos concurrentes
+    await rebalanceGuard.recordRebalance();
 
+    console.log(`\n[Rebalance Trigger:${trigger}] ⚡ Re-ajustando grilla en torno al precio $${centerPrice.toFixed(2)} USD (ATR: $${newAtr.toFixed(2)} USD | isDropRecenter: ${isDropRecenter})...`);
+
+    const rebalanced = gridManager.adjustToVolatility(
+      newAtr,
+      centerPrice,
+      env.ATR_MULTIPLIER,
+      env.MIN_GRID_RANGE_USD.toNumber(),
+      env.MAX_GRID_RANGE_USD.toNumber()
+    );
+
+    const currentCostFloor = wacTracker.getCostFloor();
     const currentOpenOrders = await repository.getOpenOrders();
-    for (const ord of currentOpenOrders) {
-      const isSellAboveMarket =
-        ord.side === OrderSide.SELL &&
-        new Decimal(ord.price).greaterThan(centerPrice.times(1.005));
+    const { toArchiveLegacy, toCancel } = classifyRebalanceOrders(
+      currentOpenOrders,
+      centerPrice.toNumber(),
+      rebalanced.newUpperPrice.toNumber(),
+      currentCostFloor
+    );
 
-      if (isDropRecenter && isSellAboveMarket && ord.exchangeId) {
+    for (const ord of toArchiveLegacy) {
+      if (ord.exchangeId) {
         console.log(
-          `[Legacy Vault Archiver] 🏛️ Archivando orden de VENTA Nivel ${ord.gridLevelId} ($${new Decimal(ord.price).toFixed(2)} USD) en Bóveda Legacy por caída de rango. Permanecerá ACTIVA en Binance Spot (GTC).`
+          `[Legacy Vault Archiver] 🏛️ Archivando orden de VENTA Nivel ${ord.gridLevelId} ($${new Decimal(ord.price).toFixed(2)} USD) en Bóveda Legacy (CostFloor: $${currentCostFloor.toFixed(2)}). Permanecerá ACTIVA en Binance Spot (GTC).`
         );
         await repository.createLegacyOrder({
           exchangeId: ord.exchangeId,
-          symbol: ord.symbol,
+          symbol,
           side: OrderSide.SELL,
           price: new Decimal(ord.price),
           amount: new Decimal(ord.amount),
+          costBasis: wacTracker.getAvgCostUsd() > 0 ? new Decimal(wacTracker.getAvgCostUsd()) : undefined,
           originalGridLevelId: ord.gridLevelId,
           status: OrderStatus.OPEN,
         });
         await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
-      } else {
-        if (ord.exchangeId) {
-          try {
-            await exchangeAdapter.cancelOrder(ord.exchangeId, symbol);
-          } catch (err) {
-            // Ignorar error si ya estaba cancelada
-          }
-        }
-        await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
       }
+    }
+
+    for (const ord of toCancel) {
+      if (ord.exchangeId) {
+        try {
+          await exchangeAdapter.cancelOrder(ord.exchangeId, symbol);
+        } catch (err) {
+          // Ignorar error si ya estaba cancelada
+        }
+      }
+      await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
     }
 
     // Re-consultar saldos libres reales en Binance tras cancelar/archivar órdenes
@@ -241,17 +311,18 @@ async function main() {
       }
     }
 
-    const rebalanced = gridManager.adjustToVolatility(
-      newAtr,
-      centerPrice,
-      env.ATR_MULTIPLIER,
-      env.MIN_GRID_RANGE_USD.toNumber(),
-      env.MAX_GRID_RANGE_USD.toNumber()
-    );
-
-    // Generar grilla activa fresca y simétrica en torno a centerPrice
+    // Generar grilla activa fresca y simétrica en torno a centerPrice (con Blindaje Cost-Floor)
     const newSeedPlans = gridManager.generateSeedOrders(centerPrice, [], liveUsdtFree, liveBtcFree);
+    let placedRebalanceCount = 0;
     for (const plan of newSeedPlans) {
+      if (plan.side === 'sell') {
+        const costCheck = wacTracker.checkSellPrice(plan.price);
+        if (!costCheck.allowed) {
+          console.warn(costCheck.reason);
+          continue;
+        }
+      }
+
       try {
         const createdOrder = await exchangeAdapter.createOrder({
           symbol,
@@ -272,6 +343,7 @@ async function main() {
           gridLevelId: plan.levelIndex,
           status: OrderStatus.OPEN,
         });
+        placedRebalanceCount++;
       } catch (err: any) {
         if (isInsufficientFundsError(err)) {
           console.warn(`[Rebalance Insufficient Funds Alert] 🚨 Binance rechazó orden re-sembrada por saldo insuficiente (-2010).`);
@@ -281,7 +353,7 @@ async function main() {
       }
     }
 
-    console.log(`[Rebalance Complete] ✨ Grilla Re-ajustada: Nuevo rango $${rebalanced.newLowerPrice.toFixed(2)} - $${rebalanced.newUpperPrice.toFixed(2)} USD (${newSeedPlans.length} órdenes activas re-sembradas limpicamente).\n`);
+    console.log(`[Rebalance Complete] ✨ Grilla Re-ajustada: Nuevo rango $${rebalanced.newLowerPrice.toFixed(2)} - $${rebalanced.newUpperPrice.toFixed(2)} USD (${placedRebalanceCount}/${newSeedPlans.length} órdenes activas re-sembradas | ${toArchiveLegacy.length} archivadas en Legacy).\n`);
   };
 
   // Si DRY_RUN === false (Ejecución real en Binance Spot), conectar WebSocket privado watchOrders()
@@ -351,6 +423,8 @@ async function main() {
         const legacyGrossProfit = stepSize.times(new Decimal(event.amount));
         const legacyNetProfitUsd = Decimal.max(0.005, legacyGrossProfit.minus(feeUsd));
 
+        wacTracker.applyFill('SELL', event.price, event.amount, feeUsd);
+
         await notifier.notifyLegacyOrderExecution({
           symbol,
           amount: event.amount,
@@ -403,17 +477,25 @@ async function main() {
       const feeUsd = event.fee?.cost ? new Decimal(event.fee.cost) : grossProfit.times(0.001);
       netProfitUsd = Decimal.max(0.005, grossProfit.minus(feeUsd));
 
-      // AUTO-COMPOUNDING INMEDIATO:
-      // Reinvertir el profit neto directamente en el capital de trabajo de la grilla (GRID_INVESTMENT).
-      // NO toca LIFETIME_ALLOCATION_USD (Inyección Base), de modo que la inyección base permanece intacta.
-      try {
-        const currentInvestment = gridManager.getConfig().investment;
-        const newInvestment = currentInvestment.plus(netProfitUsd);
-        gridManager.updateInvestment(newInvestment);
-        await repository.setBotConfig('GRID_INVESTMENT', newInvestment.toFixed(2));
-        console.log(`[Auto-Compounding] 📈 Profit reinvertido: +$${netProfitUsd.toFixed(4)} USD. Nuevo GRID_INVESTMENT: $${newInvestment.toFixed(2)} USD`);
-      } catch (err: any) {
-        console.warn('[Auto-Compounding Warning] No se pudo actualizar GRID_INVESTMENT tras venta:', err.message || err);
+      // AUTO-COMPOUNDING SEGURO:
+      // Solo se ejecuta si ENABLE_COMPOUNDING="true" y usando estrictamente el profit neto real (WAC) positivo.
+      if (env.ENABLE_COMPOUNDING) {
+        try {
+          const baseInjectedStr = await repository.getBotConfig('LIFETIME_ALLOCATION_USD');
+          const baseCapital = baseInjectedStr ? new Decimal(baseInjectedStr) : env.GRID_INVESTMENT;
+          const newInvestment = computeEffectiveGridCapital(
+            baseCapital,
+            wacTracker.getRealizedPnLNetUsd(),
+            true
+          );
+          if (!newInvestment.equals(gridManager.getConfig().investment)) {
+            gridManager.updateInvestment(newInvestment);
+            await repository.setBotConfig('GRID_INVESTMENT', newInvestment.toFixed(2));
+            console.log(`[Auto-Compounding WAC] 📈 Capital efectivo actualizado: $${newInvestment.toFixed(2)} USD (WAC Net PnL: $${wacTracker.getRealizedPnLNetUsd().toFixed(2)})`);
+          }
+        } catch (err: any) {
+          console.warn('[Auto-Compounding Warning] No se pudo actualizar GRID_INVESTMENT tras venta:', err.message || err);
+        }
       }
     }
 
@@ -440,12 +522,32 @@ async function main() {
       );
     }
 
+    // Actualizar WAC Tracker en vivo con el fill ejecutado
+    const fillNotionalUsd = Number(event.amount) * Number(event.price);
+    const liveFeeUsd = convertFeeToUsd(
+      event.fee?.cost ? Number(event.fee.cost) : undefined,
+      event.fee?.currency,
+      Number(event.price),
+      550,
+      fillNotionalUsd
+    );
+    wacTracker.applyFill(event.side, event.price, event.amount, liveFeeUsd);
+
     const flipPlan = gridManager.handleOrderFill(event);
     if (flipPlan) {
       // Si el cortacircuitos está activo y la contra-orden es una COMPRA, frenar
       if (flipPlan.side === 'buy' && circuitBreaker.getStatus().isTripped) {
         console.warn(`[CircuitBreaker] 🛑 Contra-orden de COMPRA (Flip) bloqueada por Cortacircuitos activo.`);
         return;
+      }
+
+      // Cost-Floor Guard sobre contra-orden de VENTA (Flip)
+      if (flipPlan.side === 'sell') {
+        const flipCostCheck = wacTracker.checkSellPrice(flipPlan.price);
+        if (!flipCostCheck.allowed) {
+          console.warn(flipCostCheck.reason);
+          return;
+        }
       }
 
       try {
@@ -518,6 +620,14 @@ async function main() {
         continue;
       }
 
+      if (plan.side === 'sell') {
+        const seedCostCheck = wacTracker.checkSellPrice(plan.price);
+        if (!seedCostCheck.allowed) {
+          console.warn(seedCostCheck.reason);
+          continue;
+        }
+      }
+
       try {
         const createdOrder = await exchangeAdapter.createOrder({
           symbol,
@@ -559,7 +669,7 @@ async function main() {
   }
 
   volatilityEngine.on('VOLATILITY_CHANGE', async (newAtr: Decimal) => {
-    await performGridRebalance(newAtr, undefined, false);
+    await performGridRebalance(newAtr, undefined, false, 'ATR');
   });
 
   await volatilityEngine.start(symbol, env.ATR_TIMEFRAME, env.ATR_PERIOD);
@@ -672,7 +782,7 @@ async function main() {
               await repository.setBotConfig('LIFETIME_ALLOCATION_USD', newTotalInjected.toFixed(2));
 
               const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
-              await performGridRebalance(currentAtr, ticker.last, false);
+              await performGridRebalance(currentAtr, ticker.last, false, 'DEPOSIT', true);
 
               await notifier.sendSlackMessage(
                 `💰 *NUEVA INYECCIÓN DETECTADA Y ASIGNADA A LA GRILLA*\n` +
@@ -722,7 +832,7 @@ async function main() {
               `[Gap Recenter Guard] ⚠️ Brecha excesiva detectada alrededor del precio $${ticker.last.toFixed(2)} USD (Venta cercana: $${minSell.toFixed(2)}). Recentrando grilla para eliminar la Zona Muerta y archivar órdenes en Legacy...`
             );
             const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
-            await performGridRebalance(currentAtr, ticker.last, true);
+            await performGridRebalance(currentAtr, ticker.last, true, 'GAP');
           }
         }
       }
@@ -738,8 +848,8 @@ async function main() {
         priceDriftGuard.recordTrigger();
         console.warn(`[Price Drift Trigger] 🧭 ${driftCheck.message} Recentrando grilla proactivamente...`);
         const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
-        const isDrop = ticker.last.lessThan(gridManager.getConfig().lowerPrice);
-        await performGridRebalance(currentAtr, ticker.last, isDrop);
+        const isDrop = driftCheck.direction === 'lower';
+        await performGridRebalance(currentAtr, ticker.last, isDrop, 'PRICE_DRIFT');
       }
 
       // EVALUACIÓN DE OUT OF BOUNDS CON RECENTRADO AUTÓNOMO
@@ -753,7 +863,7 @@ async function main() {
           console.log(`[OOB Auto-Recenter] 🔄 Forzando recentrado dinámico de grilla alrededor de $${ticker.last.toFixed(2)} USD...`);
           const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
           const isDrop = ticker.last.lessThan(gridManager.getConfig().lowerPrice);
-          await performGridRebalance(currentAtr, ticker.last, isDrop);
+          await performGridRebalance(currentAtr, ticker.last, isDrop, 'OOB');
         }
       }
     } catch (err) {

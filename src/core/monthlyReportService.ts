@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import Decimal from 'decimal.js';
+import { convertFeeToUsd } from './wacTracker';
 
 export interface MonthlySummaryData {
   month: number;
@@ -23,9 +24,23 @@ const MONTH_NAMES = [
 ];
 
 /**
- * Calcula la ganancia neta realizada (FIFO matching de fills) manteniendo el inventario continuo.
+ * Calcula la ganancia neta realizada mensual usando Costo Promedio Ponderado (WAC) continuo
+ * y conversión real de fees (USDT / BTC / BNB) a USD, registrando ganancias y pérdidas realizadas.
  */
-export function calculateContinuousMonthlyStats(allFills: Array<{ side: string; price: any; amount: any; fee?: any; updatedAt: Date }>): Map<string, {
+export function calculateContinuousMonthlyStats(
+  allFills: Array<{
+    side: string;
+    price: any;
+    amount: any;
+    fee?: any;
+    feeCost?: any;
+    feeCurrency?: string | null;
+    updatedAt: Date;
+  }>,
+  bnbPriceUsd: number = 550,
+  initialBtcQty: number = 0,
+  initialBtcAvgCost: number = 0
+): Map<string, {
   netProfitUsd: number;
   totalVolumeUsd: number;
   totalFeesUsd: number;
@@ -40,7 +55,10 @@ export function calculateContinuousMonthlyStats(allFills: Array<{ side: string; 
     grossRealized: number;
   }>();
 
-  const inventory: { price: number; amount: number }[] = [];
+  let runningBtcQty = new Decimal(Math.max(0, initialBtcQty));
+  let runningAvgCost = runningBtcQty.gt(0)
+    ? new Decimal(Math.max(0, initialBtcAvgCost))
+    : new Decimal(0);
 
   for (const f of allFills) {
     const y = f.updatedAt.getUTCFullYear();
@@ -63,16 +81,31 @@ export function calculateContinuousMonthlyStats(allFills: Array<{ side: string; 
     const price = Number(f.price);
     const amount = Number(f.amount);
     const notional = price * amount;
-    const fee = f.fee ? Number(f.fee) : notional * 0.00075;
-    st.totalFeesUsd += fee;
+    const rawFee = f.feeCost !== undefined && f.feeCost !== null
+      ? Number(f.feeCost)
+      : (f.fee !== undefined && f.fee !== null ? Number(f.fee) : undefined);
+    const feeUsd = convertFeeToUsd(rawFee, f.feeCurrency, price, bnbPriceUsd, notional);
+    st.totalFeesUsd += feeUsd;
     st.totalVolumeUsd += notional;
 
+    const pDec = new Decimal(price);
+    const aDec = new Decimal(amount);
+
     if (f.side === 'BUY') {
-      // Compra
+      const newQty = runningBtcQty.plus(aDec);
+      if (newQty.gt(0)) {
+        runningAvgCost = runningBtcQty.times(runningAvgCost).plus(pDec.times(aDec)).div(newQty);
+      }
+      runningBtcQty = newQty;
     } else {
-      // Venta en la grilla: spread del escalón * monto
-      const defaultStepSpread = 850.0;
-      st.grossRealized += defaultStepSpread * amount;
+      // Venta real WAC: (precioVenta - avgCost) * monto (permite profit < 0)
+      const grossPnL = pDec.minus(runningAvgCost).times(aDec).toNumber();
+      st.grossRealized += grossPnL;
+      runningBtcQty = runningBtcQty.minus(aDec);
+      if (runningBtcQty.lte(new Decimal('1e-12'))) {
+        runningBtcQty = new Decimal(0);
+        runningAvgCost = new Decimal(0);
+      }
     }
   }
 
@@ -130,12 +163,12 @@ export async function syncAndFetchMonthlyReports(
     prisma.order.findMany({
       where: { status: 'FILLED' },
       orderBy: { updatedAt: 'asc' },
-      select: { side: true, price: true, amount: true, fee: true, updatedAt: true },
+      select: { side: true, price: true, amount: true, fee: true, feeCost: true, feeCurrency: true, updatedAt: true },
     }).catch(() => []),
     prisma.legacyOrder.findMany({
       where: { status: 'FILLED' },
       orderBy: { updatedAt: 'asc' },
-      select: { side: true, price: true, amount: true, feeCost: true, feeCurrency: true, updatedAt: true },
+      select: { side: true, price: true, amount: true, fee: true, feeCost: true, feeCurrency: true, updatedAt: true },
     }).catch(() => []),
   ]);
 
@@ -145,13 +178,18 @@ export async function syncAndFetchMonthlyReports(
       side: lo.side || 'SELL',
       price: lo.price,
       amount: lo.amount,
-      fee: lo.feeCurrency?.toUpperCase() === 'BNB' ? null : lo.feeCost,
+      fee: lo.fee,
+      feeCost: lo.feeCost,
+      feeCurrency: lo.feeCurrency,
       updatedAt: lo.updatedAt,
     })),
   ].sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime());
 
-  // 2. Calcular estadísticas mensuales con inventario FIFO continuo
-  const monthStatsMap = calculateContinuousMonthlyStats(allFills);
+  const initialBtcQty = parseFloat(process.env.INITIAL_BTC_QTY || '0');
+  const initialBtcAvgCost = parseFloat(process.env.INITIAL_BTC_AVG_COST || '0');
+
+  // 2. Calcular estadísticas mensuales con WAC continuo real
+  const monthStatsMap = calculateContinuousMonthlyStats(allFills, 550, initialBtcQty, initialBtcAvgCost);
 
   // Asegurar que los meses relevantes estén en la lista
   const activeMonthKeys = new Set<string>(Array.from(monthStatsMap.keys()));
@@ -181,7 +219,8 @@ export async function syncAndFetchMonthlyReports(
     const startingCapital = Number(runningStartingCapital.toFixed(2));
     const injectedThisMonth = isCurrent ? Math.max(0, currentInjectedCapital - startingCapital) : 0;
     const baseOperating = startingCapital + injectedThisMonth;
-    const roiPercent = baseOperating > 0 ? Number(((st.netProfitUsd / baseOperating) * 100).toFixed(2)) : 0;
+    // El ROI % mensual se calcula exactamente sobre `startingCapital`, coincidiendo con el texto `s/ $startingCapital`
+    const roiPercent = startingCapital > 0 ? Number(((st.netProfitUsd / startingCapital) * 100).toFixed(2)) : 0;
     const closingCapital = Number((baseOperating + st.netProfitUsd).toFixed(2));
 
     // Guardar o actualizar en la tabla MonthlyReport de PostgreSQL
