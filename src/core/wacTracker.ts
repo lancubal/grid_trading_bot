@@ -52,10 +52,12 @@ export function convertFeeToUsd(
   bnbPriceUsd: number,
   fallbackNotionalUsd?: number
 ): number {
-  const comm = commission !== undefined && commission !== null ? Number(commission) : 0;
+  const hasExplicitCommission = commission !== undefined && commission !== null;
+  const comm = hasExplicitCommission ? Number(commission) : 0;
   const asset = (commissionAsset || '').toUpperCase();
 
-  if (comm > 0) {
+  if (hasExplicitCommission) {
+    if (comm <= 0) return 0;
     if (asset === 'USDT' || asset === 'FDUSD' || asset === 'USDC' || asset === 'BUSD') {
       return comm;
     }
@@ -65,8 +67,6 @@ export function convertFeeToUsd(
     if (asset === 'BNB') {
       return comm * bnbPriceUsd;
     }
-    // Si no se especificó moneda pero el valor es muy pequeño respecto al nocional,
-    // tratarlo como USD solo si no es BNB; caso contrario usar fallback 0.075%.
     if (!asset) {
       return comm;
     }

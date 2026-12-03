@@ -2,6 +2,7 @@ import { PrismaClient } from '@prisma/client';
 import Decimal from 'decimal.js';
 import ccxt from 'ccxt';
 import https from 'https';
+import { computeWacState, WacTradeInput } from './wacTracker';
 
 export interface EquitySummary {
   spotBtcPrice: number;
@@ -25,8 +26,14 @@ export interface EquitySummary {
     valueUsd: number;
   };
   injectedBaseCapital: number;
+  grossRealizedTradingProfit: number;
+  totalRealizedFeesUsd: number;
   netRealizedTradingProfit: number;
+  avgBtcCostUsd: number;
   unrealizedFloatingProfit: number;
+  expectedEquityUsd: number;
+  reconciliationDriftUsd: number;
+  hasReconciliationDriftAlert: boolean;
   systemBookValueUsd: number;
   marketValuationDeltaUsd: number;
   marketValuationDeltaPct: number;
@@ -38,6 +45,59 @@ export interface EquitySummary {
   progressTowardsGoalPct: number;
   bookValueProgressPct: number;
   remainingTowardsGoalUsd: number;
+}
+
+export interface WacEquityComputationInput {
+  trades: WacTradeInput[];
+  injectedBaseCapital: number;
+  totalEquityUsd: number;
+  spotBtcPrice: number;
+  spotBnbPrice: number;
+  initialBtcQty?: number;
+  initialBtcAvgCost?: number;
+}
+
+/**
+ * Función pura de contabilidad WAC para EquitySummary.
+ * Reemplaza el spread fijo de $850 por PnL realizado real (ganancias y pérdidas) y fees convertidos a USD.
+ */
+export function computeWacEquityMetrics(input: WacEquityComputationInput) {
+  const wac = computeWacState(
+    input.trades,
+    input.spotBnbPrice,
+    input.initialBtcQty ?? 0,
+    input.initialBtcAvgCost ?? 0
+  );
+
+  const grossRealizedTradingProfit = Number(wac.realizedPnLGrossUsd.toFixed(2));
+  const totalRealizedFeesUsd = Number(wac.totalFeesUsd.toFixed(2));
+  const netRealizedTradingProfit = Number(wac.realizedPnLNetUsd.toFixed(2));
+  const avgBtcCostUsd = Number(wac.avgCostUsd.toFixed(2));
+
+  const unrealizedFloatingProfit =
+    wac.btcQty > 0
+      ? Number(((input.spotBtcPrice - wac.avgCostUsd) * wac.btcQty).toFixed(2))
+      : 0;
+
+  const expectedEquityUsd = Number(
+    (input.injectedBaseCapital + netRealizedTradingProfit + unrealizedFloatingProfit).toFixed(2)
+  );
+  const reconciliationDriftUsd = Number(
+    (input.totalEquityUsd - expectedEquityUsd).toFixed(2)
+  );
+  const hasReconciliationDriftAlert = Math.abs(reconciliationDriftUsd) > 5;
+
+  return {
+    grossRealizedTradingProfit,
+    totalRealizedFeesUsd,
+    netRealizedTradingProfit,
+    avgBtcCostUsd,
+    unrealizedFloatingProfit,
+    expectedEquityUsd,
+    reconciliationDriftUsd,
+    hasReconciliationDriftAlert,
+    wacBtcQty: wac.btcQty,
+  };
 }
 
 export function fetchBinanceSpotPrice(symbol: string = 'BTCUSDT'): Promise<number> {
@@ -171,40 +231,59 @@ export async function calculateAccountEquity(
     orderBy: { updatedAt: 'asc' },
   }).catch(() => []);
 
-  const defaultStepSpread = 850.0;
-  let periodBuyVol = 0;
-  let periodSellVol = 0;
-  let periodFeesPaid = 0;
-  let grossRealizedProfit = 0;
-  for (const f of filledOrders) {
-    const price = Number(f.price);
-    const amount = Number(f.amount);
-    const notional = price * amount;
-    const fee = f.fee ? Number(f.fee) : notional * 0.00075;
-    periodFeesPaid += fee;
+  const initialBtcQty = parseFloat(
+    process.env.INITIAL_BTC_QTY || configMap.get('INITIAL_BTC_QTY') || '0'
+  );
+  const initialBtcAvgCost = parseFloat(
+    process.env.INITIAL_BTC_AVG_COST || configMap.get('INITIAL_BTC_AVG_COST') || '0'
+  );
 
-    if (f.side === 'BUY') {
-      periodBuyVol += notional;
-    } else {
-      periodSellVol += notional;
-      // Ganancia de la grilla por venta = stepSize (~$850) * amount
-      grossRealizedProfit += defaultStepSpread * amount;
-    }
-  }
+  const combinedTrades: WacTradeInput[] = [
+    ...filledOrders.map((f) => ({
+      id: f.id,
+      timestamp: f.updatedAt.getTime(),
+      isBuyer: f.side === 'BUY',
+      price: Number(f.price),
+      qty: Number(f.amount),
+      commission: f.feeCost !== undefined && f.feeCost !== null
+        ? Number(f.feeCost)
+        : (f.fee !== undefined && f.fee !== null ? Number(f.fee) : undefined),
+      commissionAsset: f.feeCurrency || undefined,
+    })),
+    ...filledLegacyOrders.map((leg) => ({
+      id: leg.id,
+      timestamp: leg.updatedAt.getTime(),
+      isBuyer: false,
+      price: Number(leg.price),
+      qty: Number(leg.amount),
+      commission: leg.feeCost !== undefined && leg.feeCost !== null
+        ? Number(leg.feeCost)
+        : (leg.fee !== undefined && leg.fee !== null ? Number(leg.fee) : undefined),
+      commissionAsset: leg.feeCurrency || undefined,
+    })),
+  ].sort((a, b) => a.timestamp - b.timestamp);
 
-  // Sumar ganancias netas de las ventas ejecutadas de la Bóveda Legacy al Valor Generado
-  for (const leg of filledLegacyOrders) {
-    const price = Number(leg.price);
-    const amount = Number(leg.amount);
-    const notional = price * amount;
-    const isBnbFee = leg.feeCurrency?.toUpperCase() === 'BNB';
-    const fee = (!isBnbFee && leg.feeCost) ? Number(leg.feeCost) : notional * 0.00075;
-    periodFeesPaid += fee;
-    periodSellVol += notional;
-    grossRealizedProfit += defaultStepSpread * amount;
-  }
+  const wacMetrics = computeWacEquityMetrics({
+    trades: combinedTrades,
+    injectedBaseCapital,
+    totalEquityUsd,
+    spotBtcPrice,
+    spotBnbPrice,
+    initialBtcQty,
+    initialBtcAvgCost,
+  });
 
-  const netRealizedTradingProfit = Number((grossRealizedProfit - periodFeesPaid).toFixed(2));
+  const {
+    grossRealizedTradingProfit,
+    totalRealizedFeesUsd,
+    netRealizedTradingProfit,
+    avgBtcCostUsd,
+    unrealizedFloatingProfit,
+    expectedEquityUsd,
+    reconciliationDriftUsd,
+    hasReconciliationDriftAlert,
+  } = wacMetrics;
+
   const systemBookValueUsd = Number((injectedBaseCapital + netRealizedTradingProfit).toFixed(2));
   const marketValuationDeltaUsd = Number((totalEquityUsd - systemBookValueUsd).toFixed(2));
   const marketValuationDeltaPct = systemBookValueUsd > 0
@@ -218,9 +297,12 @@ export async function calculateAccountEquity(
     : spotBtcPrice;
 
   const totalAccountReturnUsd = Number((totalEquityUsd - injectedBaseCapital).toFixed(2));
-  const unrealizedFloatingProfit = marketValuationDeltaUsd;
-  const totalAccountReturnPct = Number(((totalAccountReturnUsd / injectedBaseCapital) * 100).toFixed(2));
-  const compoundingRunRatePct = Number(((netRealizedTradingProfit / injectedBaseCapital) * 100).toFixed(2));
+  const totalAccountReturnPct = injectedBaseCapital > 0
+    ? Number(((totalAccountReturnUsd / injectedBaseCapital) * 100).toFixed(2))
+    : 0;
+  const compoundingRunRatePct = injectedBaseCapital > 0
+    ? Number(((netRealizedTradingProfit / injectedBaseCapital) * 100).toFixed(2))
+    : 0;
 
   const progressTowardsGoalPct = Number(((totalEquityUsd / targetGoalUsd) * 100).toFixed(2));
   const bookValueProgressPct = Number(((systemBookValueUsd / targetGoalUsd) * 100).toFixed(2));
@@ -248,8 +330,14 @@ export async function calculateAccountEquity(
       valueUsd: Number(bnbValueUsd.toFixed(2)),
     },
     injectedBaseCapital,
+    grossRealizedTradingProfit,
+    totalRealizedFeesUsd,
     netRealizedTradingProfit,
+    avgBtcCostUsd,
     unrealizedFloatingProfit,
+    expectedEquityUsd,
+    reconciliationDriftUsd,
+    hasReconciliationDriftAlert,
     systemBookValueUsd,
     marketValuationDeltaUsd,
     marketValuationDeltaPct,
