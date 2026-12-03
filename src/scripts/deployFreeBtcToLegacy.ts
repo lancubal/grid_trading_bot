@@ -45,8 +45,20 @@ async function runDeployFreeBtc() {
   try {
     await exchange.loadMarkets();
     const market = exchange.market(SYMBOL);
-    const stepSize = Number(market?.precision?.amount ? Math.pow(10, -market.precision.amount) : 0.00001);
-    const tickSize = Number(market?.precision?.price ? Math.pow(10, -market.precision.price) : 0.01);
+    const rawAmtPrec = market?.precision?.amount;
+    const stepSize =
+      typeof rawAmtPrec === 'number' && rawAmtPrec > 0
+        ? rawAmtPrec < 1
+          ? rawAmtPrec
+          : Math.pow(10, -rawAmtPrec)
+        : 0.00001;
+    const rawPricePrec = market?.precision?.price;
+    const tickSize =
+      typeof rawPricePrec === 'number' && rawPricePrec > 0
+        ? rawPricePrec < 1
+          ? rawPricePrec
+          : Math.pow(10, -rawPricePrec)
+        : 0.01;
     const minNotionalUsd = Number(market?.limits?.cost?.min || 10);
 
     const [accountInfo, btcTicker, bnbTicker, openOrders] = await Promise.all([
