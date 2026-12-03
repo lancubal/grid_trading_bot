@@ -71,6 +71,10 @@ export const EnvSchema = z.object({
     .default('false'),
   REGIME_THRESHOLD_PCT: z.coerce.number().default(1.09),
 
+  // Guardián Global de Rebalanceo (Anti-Churning Persistente + Histéresis)
+  GLOBAL_REBALANCE_COOLDOWN_MINS: z.coerce.number().int().default(120),
+  REBALANCE_MIN_HYSTERESIS_PCT: z.coerce.number().default(0.015),
+
   // Blindaje Universal de Costo (Cost-Floor Guard & WAC Inicial)
   MIN_SELL_MARGIN_PCT: z.coerce.number().default(0.004),
   INITIAL_BTC_QTY: z.coerce.number().default(0),

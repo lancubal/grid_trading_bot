@@ -17,6 +17,7 @@ import { FomoGuard } from './core/fomoGuard';
 import { PriceDriftGuard } from './core/priceDriftGuard';
 import { AutoBnbFeeManager } from './core/autoBnbFeeManager';
 import { WacTracker, classifyRebalanceOrders, convertFeeToUsd } from './core/wacTracker';
+import { RebalanceGuard, RebalanceTriggerSource } from './core/rebalanceGuard';
 import { setupDailyReportCron } from './cron/dailyReport';
 import { OHLCV } from './backtest/backtester';
 
@@ -70,6 +71,17 @@ async function main() {
   );
   console.log(
     `[COST-GUARD] 🛡️ WAC Tracker hidratado (${historicalTradesForWac.length} trades): Inventario=${wacBootState.btcQty.toFixed(6)} BTC | WAC=$${wacBootState.avgCostUsd.toFixed(2)} | CostFloor=$${wacTracker.getCostFloor().toFixed(2)} (+${(env.MIN_SELL_MARGIN_PCT * 100).toFixed(2)}%)`
+  );
+
+  // Guardián Global de Rebalanceo (Cooldown persistente en PostgreSQL + Histéresis)
+  const rebalanceGuard = new RebalanceGuard(
+    env.GLOBAL_REBALANCE_COOLDOWN_MINS,
+    env.REBALANCE_MIN_HYSTERESIS_PCT,
+    repository
+  );
+  const lastRebalTs = await rebalanceGuard.hydrate();
+  console.log(
+    `[RebalanceGuard] 🛡️ Cooldown global cargado: ${env.GLOBAL_REBALANCE_COOLDOWN_MINS}m | Histéresis mínima: ${(env.REBALANCE_MIN_HYSTERESIS_PCT * 100).toFixed(2)}% | Último rebalanceo: ${lastRebalTs > 0 ? new Date(lastRebalTs).toISOString() : 'Nunca'}`
   );
   const dbInvestment = await repository.getBotConfig('GRID_INVESTMENT');
   const rawGridConfig = getGridConfigFromEnv(env);
@@ -192,7 +204,13 @@ async function main() {
   const matchingEngine = new LocalMatchingEngine(repository, systemBus);
 
   // Función reutilizable de Rebalance de Grilla
-  const performGridRebalance = async (newAtr: Decimal, targetPrice?: Decimal, isDropRecenter: boolean = false) => {
+  const performGridRebalance = async (
+    newAtr: Decimal,
+    targetPrice?: Decimal,
+    isDropRecenter: boolean = false,
+    trigger: RebalanceTriggerSource = 'ATR',
+    isEmergency: boolean = false
+  ) => {
     if (circuitBreaker.getStatus().isTripped) {
       console.warn(`[Rebalance Suspended] 🛑 Re-ajuste por volatilidad ATR pausado temporalmente por Cortacircuitos activo.`);
       return;
@@ -200,7 +218,26 @@ async function main() {
 
     const latestTicker = await exchangeAdapter.fetchTicker(symbol);
     const centerPrice = targetPrice ?? latestTicker.last;
-    const highestGridLevel = gridManager.getConfig().upperPrice;
+    const currentGridCfg = gridManager.getConfig();
+    const highestGridLevel = currentGridCfg.upperPrice;
+
+    // Evaluar Cooldown Global persistente + Histéresis mínima (anti-churning)
+    const proposedRange = Math.max(
+      env.MIN_GRID_RANGE_USD.toNumber(),
+      Math.min(env.MAX_GRID_RANGE_USD.toNumber(), newAtr.toNumber() * env.ATR_MULTIPLIER * 2)
+    );
+    const guardCheck = rebalanceGuard.evaluate({
+      trigger,
+      currentLower: currentGridCfg.lowerPrice.toNumber(),
+      currentUpper: currentGridCfg.upperPrice.toNumber(),
+      proposedCenter: centerPrice.toNumber(),
+      proposedRange,
+      isEmergency,
+    });
+    if (!guardCheck.allowed) {
+      console.warn(guardCheck.reason);
+      return;
+    }
 
     // Evaluaciones de Bloqueo FOMO (Escudo Anti-Comprar la Cima de un Pump)
     const fomoCheck = fomoGuard.checkFomoRisk(centerPrice, highestGridLevel);
@@ -209,7 +246,10 @@ async function main() {
       return;
     }
 
-    console.log(`\n[Rebalance Trigger] ⚡ Re-ajustando grilla en torno al precio $${centerPrice.toFixed(2)} USD (ATR: $${newAtr.toFixed(2)} USD | isDropRecenter: ${isDropRecenter})...`);
+    // Registrar timestamp global inmediatamente en BD para prevenir disparos concurrentes
+    await rebalanceGuard.recordRebalance();
+
+    console.log(`\n[Rebalance Trigger:${trigger}] ⚡ Re-ajustando grilla en torno al precio $${centerPrice.toFixed(2)} USD (ATR: $${newAtr.toFixed(2)} USD | isDropRecenter: ${isDropRecenter})...`);
 
     const rebalanced = gridManager.adjustToVolatility(
       newAtr,
@@ -620,7 +660,7 @@ async function main() {
   }
 
   volatilityEngine.on('VOLATILITY_CHANGE', async (newAtr: Decimal) => {
-    await performGridRebalance(newAtr, undefined, false);
+    await performGridRebalance(newAtr, undefined, false, 'ATR');
   });
 
   await volatilityEngine.start(symbol, env.ATR_TIMEFRAME, env.ATR_PERIOD);
@@ -733,7 +773,7 @@ async function main() {
               await repository.setBotConfig('LIFETIME_ALLOCATION_USD', newTotalInjected.toFixed(2));
 
               const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
-              await performGridRebalance(currentAtr, ticker.last, false);
+              await performGridRebalance(currentAtr, ticker.last, false, 'DEPOSIT', true);
 
               await notifier.sendSlackMessage(
                 `💰 *NUEVA INYECCIÓN DETECTADA Y ASIGNADA A LA GRILLA*\n` +
@@ -783,7 +823,7 @@ async function main() {
               `[Gap Recenter Guard] ⚠️ Brecha excesiva detectada alrededor del precio $${ticker.last.toFixed(2)} USD (Venta cercana: $${minSell.toFixed(2)}). Recentrando grilla para eliminar la Zona Muerta y archivar órdenes en Legacy...`
             );
             const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
-            await performGridRebalance(currentAtr, ticker.last, true);
+            await performGridRebalance(currentAtr, ticker.last, true, 'GAP');
           }
         }
       }
@@ -799,8 +839,8 @@ async function main() {
         priceDriftGuard.recordTrigger();
         console.warn(`[Price Drift Trigger] 🧭 ${driftCheck.message} Recentrando grilla proactivamente...`);
         const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
-        const isDrop = ticker.last.lessThan(gridManager.getConfig().lowerPrice);
-        await performGridRebalance(currentAtr, ticker.last, isDrop);
+        const isDrop = driftCheck.direction === 'lower';
+        await performGridRebalance(currentAtr, ticker.last, isDrop, 'PRICE_DRIFT');
       }
 
       // EVALUACIÓN DE OUT OF BOUNDS CON RECENTRADO AUTÓNOMO
@@ -814,7 +854,7 @@ async function main() {
           console.log(`[OOB Auto-Recenter] 🔄 Forzando recentrado dinámico de grilla alrededor de $${ticker.last.toFixed(2)} USD...`);
           const currentAtr = volatilityEngine.getCurrentAtr() || initialAtr;
           const isDrop = ticker.last.lessThan(gridManager.getConfig().lowerPrice);
-          await performGridRebalance(currentAtr, ticker.last, isDrop);
+          await performGridRebalance(currentAtr, ticker.last, isDrop, 'OOB');
         }
       }
     } catch (err) {
