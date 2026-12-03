@@ -316,15 +316,26 @@ async function main() {
       }
     }
 
-    // Generar grilla activa fresca y simétrica en torno a centerPrice (con Blindaje Cost-Floor)
+    // Generar grilla activa fresca y simétrica en torno a centerPrice (con Blindaje Cost-Floor -> LegacyVault)
     const newSeedPlans = gridManager.generateSeedOrders(centerPrice, [], liveUsdtFree, liveBtcFree);
+    const activeSellPricesForStagger: number[] = toArchiveLegacy.map((o) => Number(o.price));
     let placedRebalanceCount = 0;
+    let routedToLegacyCount = 0;
     for (const plan of newSeedPlans) {
+      let targetPrice = plan.price;
+      let routeToLegacy = false;
+
       if (plan.side === 'sell') {
-        const costCheck = wacTracker.checkSellPrice(plan.price);
-        if (!costCheck.allowed) {
-          console.warn(costCheck.reason);
-          continue;
+        const res = wacTracker.resolveSellOrder(
+          plan.price,
+          plan.amount,
+          centerPrice,
+          activeSellPricesForStagger
+        );
+        targetPrice = new Decimal(res.finalPrice);
+        if (res.action === 'ROUTE_TO_LEGACY') {
+          routeToLegacy = true;
+          if (res.logMessage) console.warn(res.logMessage);
         }
       }
 
@@ -334,21 +345,37 @@ async function main() {
           type: 'limit',
           side: plan.side,
           amount: plan.amount,
-          price: plan.price,
+          price: targetPrice,
         });
 
-        await repository.upsertGridLevel(plan.levelIndex, plan.price, plan.side === 'sell');
+        if (routeToLegacy) {
+          await repository.createLegacyOrder({
+            exchangeId: createdOrder.id,
+            symbol: createdOrder.symbol,
+            side: OrderSide.SELL,
+            price: createdOrder.price,
+            amount: createdOrder.amount,
+            costBasis: wacTracker.getAvgCostUsd() > 0 ? new Decimal(wacTracker.getAvgCostUsd()) : undefined,
+            originalGridLevelId: plan.levelIndex,
+            status: OrderStatus.OPEN,
+          });
+          activeSellPricesForStagger.push(createdOrder.price.toNumber());
+          routedToLegacyCount++;
+        } else {
+          await repository.upsertGridLevel(plan.levelIndex, createdOrder.price, plan.side === 'sell');
 
-        await repository.createOrderRecord({
-          exchangeId: createdOrder.id,
-          symbol: createdOrder.symbol,
-          side: plan.side === 'buy' ? OrderSide.BUY : OrderSide.SELL,
-          price: createdOrder.price,
-          amount: createdOrder.amount,
-          gridLevelId: plan.levelIndex,
-          status: OrderStatus.OPEN,
-        });
-        placedRebalanceCount++;
+          await repository.createOrderRecord({
+            exchangeId: createdOrder.id,
+            symbol: createdOrder.symbol,
+            side: plan.side === 'buy' ? OrderSide.BUY : OrderSide.SELL,
+            price: createdOrder.price,
+            amount: createdOrder.amount,
+            gridLevelId: plan.levelIndex,
+            status: OrderStatus.OPEN,
+          });
+          if (plan.side === 'sell') activeSellPricesForStagger.push(createdOrder.price.toNumber());
+          placedRebalanceCount++;
+        }
       } catch (err: any) {
         if (isInsufficientFundsError(err)) {
           console.warn(`[Rebalance Insufficient Funds Alert] 🚨 Binance rechazó orden re-sembrada por saldo insuficiente (-2010).`);
@@ -358,7 +385,7 @@ async function main() {
       }
     }
 
-    console.log(`[Rebalance Complete] ✨ Grilla Re-ajustada: Nuevo rango $${rebalanced.newLowerPrice.toFixed(2)} - $${rebalanced.newUpperPrice.toFixed(2)} USD (${placedRebalanceCount}/${newSeedPlans.length} órdenes activas re-sembradas | ${toArchiveLegacy.length} archivadas en Legacy).\n`);
+    console.log(`[Rebalance Complete] ✨ Grilla Re-ajustada: Nuevo rango $${rebalanced.newLowerPrice.toFixed(2)} - $${rebalanced.newUpperPrice.toFixed(2)} USD (${placedRebalanceCount} en grilla | ${routedToLegacyCount} derivadas a Legacy | ${toArchiveLegacy.length} archivadas en Legacy).\n`);
   };
 
   // Si DRY_RUN === false (Ejecución real en Binance Spot), conectar WebSocket privado watchOrders()
@@ -546,12 +573,26 @@ async function main() {
         return;
       }
 
-      // Cost-Floor Guard sobre contra-orden de VENTA (Flip)
+      // Cost-Floor Guard sobre contra-orden de VENTA (Flip): derivar a LegacyVault en vez de descartar
+      let flipTargetPrice = flipPlan.price;
+      let routeFlipToLegacy = false;
       if (flipPlan.side === 'sell') {
-        const flipCostCheck = wacTracker.checkSellPrice(flipPlan.price);
-        if (!flipCostCheck.allowed) {
-          console.warn(flipCostCheck.reason);
-          return;
+        const existingOpen = await repository.getOpenOrders().catch(() => []);
+        const existingLegacy = await repository.getOpenLegacyOrders().catch(() => []);
+        const existingSellPrices = [
+          ...existingOpen.filter((o) => o.side === OrderSide.SELL).map((o) => Number(o.price)),
+          ...existingLegacy.map((o) => Number(o.price)),
+        ];
+        const flipRes = wacTracker.resolveSellOrder(
+          flipPlan.price,
+          flipPlan.amount,
+          event.price,
+          existingSellPrices
+        );
+        flipTargetPrice = new Decimal(flipRes.finalPrice);
+        if (flipRes.action === 'ROUTE_TO_LEGACY') {
+          routeFlipToLegacy = true;
+          if (flipRes.logMessage) console.warn(flipRes.logMessage);
         }
       }
 
@@ -561,22 +602,36 @@ async function main() {
           type: 'limit',
           side: flipPlan.side,
           amount: flipPlan.amount,
-          price: flipPlan.price,
+          price: flipTargetPrice,
         });
 
-        await repository.createOrderRecord({
-          exchangeId: createdFlip.id,
-          symbol: createdFlip.symbol,
-          side: flipPlan.side === 'buy' ? OrderSide.BUY : OrderSide.SELL,
-          price: createdFlip.price,
-          amount: createdFlip.amount,
-          gridLevelId: flipPlan.levelIndex,
-          status: OrderStatus.OPEN,
-        });
+        if (routeFlipToLegacy) {
+          await repository.createLegacyOrder({
+            exchangeId: createdFlip.id,
+            symbol: createdFlip.symbol,
+            side: OrderSide.SELL,
+            price: createdFlip.price,
+            amount: createdFlip.amount,
+            costBasis: wacTracker.getAvgCostUsd() > 0 ? new Decimal(wacTracker.getAvgCostUsd()) : undefined,
+            originalGridLevelId: flipPlan.levelIndex,
+            status: OrderStatus.OPEN,
+          });
+          console.log(`[COST-GUARD Legacy Placed] 🏛️ Venta protegida colocada en Binance (${createdFlip.id}) y registrada en LegacyOrder @ $${createdFlip.price.toFixed(2)} USD`);
+        } else {
+          await repository.createOrderRecord({
+            exchangeId: createdFlip.id,
+            symbol: createdFlip.symbol,
+            side: flipPlan.side === 'buy' ? OrderSide.BUY : OrderSide.SELL,
+            price: createdFlip.price,
+            amount: createdFlip.amount,
+            gridLevelId: flipPlan.levelIndex,
+            status: OrderStatus.OPEN,
+          });
 
-        await repository.upsertGridLevel(flipPlan.levelIndex, flipPlan.price, flipPlan.side === 'sell');
+          await repository.upsertGridLevel(flipPlan.levelIndex, createdFlip.price, flipPlan.side === 'sell');
 
-        console.log(`[Flip Executed] 🔄 Contra-orden ("Flip") ${flipPlan.side.toUpperCase()} colocada a $${flipPlan.price.toFixed(2)} USD (Nivel ${flipPlan.levelIndex})`);
+          console.log(`[Flip Executed] 🔄 Contra-orden ("Flip") ${flipPlan.side.toUpperCase()} colocada a $${createdFlip.price.toFixed(2)} USD (Nivel ${flipPlan.levelIndex})`);
+        }
       } catch (err: any) {
         if (isInsufficientFundsError(err)) {
           console.warn(`[Flip Insufficient Funds Alert] 🚨 Binance rechazó orden Flip por saldo insuficiente (-2010).`);
@@ -592,8 +647,8 @@ async function main() {
 
   // 8. Ejecutar Reconciliador / Bootstrapper al reiniciar
   const bootstrapper = new Bootstrapper(exchangeAdapter, repository, gridManager);
-  // Reactivar y conciliar inventario de la Bóveda Legacy con el mercado
-  const reactivatedCount = await bootstrapper.reactivateLegacyOrders(symbol);
+  // Conciliar órdenes Legacy (solo reactivar si estuvieran invertidas por debajo del spot; preservar GTC sobre spot)
+  const reactivatedCount = await bootstrapper.reactivateLegacyOrders(symbol, currentPrice.times(0.995));
   const reconcileRes = await bootstrapper.reconcile(symbol);
 
   if (reconcileRes.hasInvertedOrders || reactivatedCount > 0) {
@@ -625,11 +680,14 @@ async function main() {
         continue;
       }
 
+      let seedTargetPrice = plan.price;
+      let routeSeedToLegacy = false;
       if (plan.side === 'sell') {
-        const seedCostCheck = wacTracker.checkSellPrice(plan.price);
-        if (!seedCostCheck.allowed) {
-          console.warn(seedCostCheck.reason);
-          continue;
+        const seedRes = wacTracker.resolveSellOrder(plan.price, plan.amount, currentPrice);
+        seedTargetPrice = new Decimal(seedRes.finalPrice);
+        if (seedRes.action === 'ROUTE_TO_LEGACY') {
+          routeSeedToLegacy = true;
+          if (seedRes.logMessage) console.warn(seedRes.logMessage);
         }
       }
 
@@ -639,22 +697,36 @@ async function main() {
           type: 'limit',
           side: plan.side,
           amount: plan.amount,
-          price: plan.price,
+          price: seedTargetPrice,
         });
 
-        await repository.upsertGridLevel(plan.levelIndex, plan.price, plan.side === 'sell');
+        if (routeSeedToLegacy) {
+          await repository.createLegacyOrder({
+            exchangeId: createdOrder.id,
+            symbol: createdOrder.symbol,
+            side: OrderSide.SELL,
+            price: createdOrder.price,
+            amount: createdOrder.amount,
+            costBasis: wacTracker.getAvgCostUsd() > 0 ? new Decimal(wacTracker.getAvgCostUsd()) : undefined,
+            originalGridLevelId: plan.levelIndex,
+            status: OrderStatus.OPEN,
+          });
+          console.log(`[COST-GUARD Seeding Legacy] 🏛️ Orden protegida colocada en LegacyVault: SELL ${createdOrder.amount} BTC @ $${createdOrder.price.toFixed(2)} USD`);
+        } else {
+          await repository.upsertGridLevel(plan.levelIndex, createdOrder.price, plan.side === 'sell');
 
-        await repository.createOrderRecord({
-          exchangeId: createdOrder.id,
-          symbol: createdOrder.symbol,
-          side: plan.side === 'buy' ? OrderSide.BUY : OrderSide.SELL,
-          price: createdOrder.price,
-          amount: createdOrder.amount,
-          gridLevelId: plan.levelIndex,
-          status: OrderStatus.OPEN,
-        });
+          await repository.createOrderRecord({
+            exchangeId: createdOrder.id,
+            symbol: createdOrder.symbol,
+            side: plan.side === 'buy' ? OrderSide.BUY : OrderSide.SELL,
+            price: createdOrder.price,
+            amount: createdOrder.amount,
+            gridLevelId: plan.levelIndex,
+            status: OrderStatus.OPEN,
+          });
 
-        console.log(`[Seeding Order] ✅ Orden límite colocada: ${plan.side.toUpperCase()} ${plan.amount} BTC @ $${plan.price.toFixed(2)} USD (Nivel ${plan.levelIndex})`);
+          console.log(`[Seeding Order] ✅ Orden límite colocada: ${plan.side.toUpperCase()} ${createdOrder.amount} BTC @ $${createdOrder.price.toFixed(2)} USD (Nivel ${plan.levelIndex})`);
+        }
       } catch (err: any) {
         if (isInsufficientFundsError(err)) {
           console.warn(`[Seeding Insufficient Funds Alert] 🚨 Binance rechazó orden de siembra (${plan.side.toUpperCase()} Nivel ${plan.levelIndex}) por saldo insuficiente (-2010).`);

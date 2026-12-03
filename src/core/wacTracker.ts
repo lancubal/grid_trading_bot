@@ -28,6 +28,82 @@ export interface CostFloorCheckResult {
   reason?: string;
 }
 
+export interface CostGuardedSellResolution {
+  action: 'PLACE_GRID' | 'ROUTE_TO_LEGACY';
+  finalPrice: number;
+  costFloor: number;
+  avgCostUsd: number;
+  logMessage?: string;
+}
+
+/**
+ * Resuelve qué hacer con una orden SELL frente al Cost-Floor Guard y el precio spot actual:
+ * - Si `targetPrice < costFloor`: deriva el lote a LegacyVault con `adjustedPrice = Math.max(costFloor, spotPrice * 1.005)`,
+ *   escalonando hacia arriba si colisiona con otra venta cercana.
+ * - Si `spotPrice` ya superó `targetPrice`: eleva el precio a `spotPrice * 1.005` para evitar ejecución taker inmediata.
+ */
+export function resolveCostGuardedSell(params: {
+  targetPrice: number;
+  amount: number;
+  avgCostUsd: number;
+  spotPrice: number;
+  minSellMarginPct?: number;
+  existingSellPrices?: number[];
+  collisionWindowUsd?: number;
+  staggerStepUsd?: number;
+}): CostGuardedSellResolution {
+  const {
+    targetPrice,
+    amount,
+    avgCostUsd,
+    spotPrice,
+    minSellMarginPct = 0.004,
+    existingSellPrices = [],
+    collisionWindowUsd = 50,
+    staggerStepUsd = 150,
+  } = params;
+
+  const costFloor = calculateCostFloor(avgCostUsd, minSellMarginPct);
+  const minMakerPrice = spotPrice > 0 ? spotPrice * 1.005 : 0;
+
+  if (costFloor > 0 && targetPrice < costFloor) {
+    let adjustedPrice = Math.max(costFloor, minMakerPrice);
+
+    // Evitar colisión exacta con órdenes de venta existentes
+    let safetyCounter = 0;
+    while (
+      safetyCounter < 25 &&
+      existingSellPrices.some((p) => Math.abs(p - adjustedPrice) <= collisionWindowUsd)
+    ) {
+      adjustedPrice += staggerStepUsd;
+      safetyCounter++;
+    }
+
+    adjustedPrice = Number(adjustedPrice.toFixed(2));
+
+    return {
+      action: 'ROUTE_TO_LEGACY',
+      finalPrice: adjustedPrice,
+      costFloor,
+      avgCostUsd,
+      logMessage: `[COST-GUARD] Precio $${targetPrice.toFixed(2)} < costFloor $${costFloor.toFixed(2)} -> Derivando ${amount.toFixed(6)} BTC a LegacyVault @ $${adjustedPrice.toFixed(2)}`,
+    };
+  }
+
+  // Nunca colocar una LIMIT SELL por debajo del precio spot actual (evita ejecución taker inmediata)
+  const finalPrice =
+    minMakerPrice > 0 && targetPrice < minMakerPrice
+      ? Number(minMakerPrice.toFixed(2))
+      : Number(targetPrice.toFixed(2));
+
+  return {
+    action: 'PLACE_GRID',
+    finalPrice,
+    costFloor,
+    avgCostUsd,
+  };
+}
+
 export interface RebalanceOrderCandidate {
   id: string;
   exchangeId?: string | null;
@@ -305,5 +381,21 @@ export class WacTracker {
       this.avgCostUsd.toNumber(),
       overrideMarginPct ?? this.minSellMarginPct
     );
+  }
+
+  public resolveSellOrder(
+    targetPrice: number | Decimal,
+    amount: number | Decimal,
+    spotPrice: number | Decimal,
+    existingSellPrices: number[] = []
+  ): CostGuardedSellResolution {
+    return resolveCostGuardedSell({
+      targetPrice: Number(targetPrice),
+      amount: Number(amount),
+      avgCostUsd: this.avgCostUsd.toNumber(),
+      spotPrice: Number(spotPrice),
+      minSellMarginPct: this.minSellMarginPct,
+      existingSellPrices,
+    });
   }
 }
