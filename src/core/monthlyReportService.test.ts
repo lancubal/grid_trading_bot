@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { calculateContinuousMonthlyStats } from './monthlyReportService';
+import { calculateContinuousMonthlyStats, computeMonthlyRoiPct } from './monthlyReportService';
 
 describe('MonthlyReportService Unit Tests', () => {
   it('debe calcular la ganancia neta WAC real con fees en USD y BNB', () => {
@@ -63,5 +63,12 @@ describe('MonthlyReportService Unit Tests', () => {
   it('debe devolver mapa vacío si no hay fills', () => {
     const statsMap = calculateContinuousMonthlyStats([]);
     expect(statsMap.size).toBe(0);
+  });
+
+  it('debe calcular ROI % mensual sobre base positiva y proteger contra base <= 0', () => {
+    expect(computeMonthlyRoiPct(-421.12, 15277.67)).toBe(-2.76);
+    expect(computeMonthlyRoiPct(500, 10000)).toBe(5);
+    expect(computeMonthlyRoiPct(-421.12, -675)).toBe(0);
+    expect(computeMonthlyRoiPct(-421.12, 0)).toBe(0);
   });
 });
