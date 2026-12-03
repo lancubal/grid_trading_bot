@@ -16,6 +16,7 @@ import { CircuitBreaker } from './core/circuitBreaker';
 import { FomoGuard } from './core/fomoGuard';
 import { PriceDriftGuard } from './core/priceDriftGuard';
 import { AutoBnbFeeManager } from './core/autoBnbFeeManager';
+import { WacTracker, classifyRebalanceOrders, convertFeeToUsd } from './core/wacTracker';
 import { setupDailyReportCron } from './cron/dailyReport';
 import { OHLCV } from './backtest/backtester';
 
@@ -57,6 +58,19 @@ async function main() {
 
   // Consultar si existe un capital dinámico configurado en la BD
   const repository = new StateRepository();
+
+  // Hidratar Costo Promedio Ponderado (WAC) real del inventario para Cost-Floor Guard
+  const wacTracker = new WacTracker(undefined, env.MIN_SELL_MARGIN_PCT);
+  const historicalTradesForWac = await repository.getAllFilledTradesForWac().catch(() => []);
+  const wacBootState = wacTracker.hydrateFromTrades(
+    historicalTradesForWac,
+    550,
+    env.INITIAL_BTC_QTY,
+    env.INITIAL_BTC_AVG_COST
+  );
+  console.log(
+    `[COST-GUARD] 🛡️ WAC Tracker hidratado (${historicalTradesForWac.length} trades): Inventario=${wacBootState.btcQty.toFixed(6)} BTC | WAC=$${wacBootState.avgCostUsd.toFixed(2)} | CostFloor=$${wacTracker.getCostFloor().toFixed(2)} (+${(env.MIN_SELL_MARGIN_PCT * 100).toFixed(2)}%)`
+  );
   const dbInvestment = await repository.getBotConfig('GRID_INVESTMENT');
   const rawGridConfig = getGridConfigFromEnv(env);
 
@@ -197,36 +211,51 @@ async function main() {
 
     console.log(`\n[Rebalance Trigger] ⚡ Re-ajustando grilla en torno al precio $${centerPrice.toFixed(2)} USD (ATR: $${newAtr.toFixed(2)} USD | isDropRecenter: ${isDropRecenter})...`);
 
-    const currentOpenOrders = await repository.getOpenOrders();
-    for (const ord of currentOpenOrders) {
-      const isSellAboveMarket =
-        ord.side === OrderSide.SELL &&
-        new Decimal(ord.price).greaterThan(centerPrice.times(1.005));
+    const rebalanced = gridManager.adjustToVolatility(
+      newAtr,
+      centerPrice,
+      env.ATR_MULTIPLIER,
+      env.MIN_GRID_RANGE_USD.toNumber(),
+      env.MAX_GRID_RANGE_USD.toNumber()
+    );
 
-      if (isDropRecenter && isSellAboveMarket && ord.exchangeId) {
+    const currentCostFloor = wacTracker.getCostFloor();
+    const currentOpenOrders = await repository.getOpenOrders();
+    const { toArchiveLegacy, toCancel } = classifyRebalanceOrders(
+      currentOpenOrders,
+      centerPrice.toNumber(),
+      rebalanced.newUpperPrice.toNumber(),
+      currentCostFloor
+    );
+
+    for (const ord of toArchiveLegacy) {
+      if (ord.exchangeId) {
         console.log(
-          `[Legacy Vault Archiver] 🏛️ Archivando orden de VENTA Nivel ${ord.gridLevelId} ($${new Decimal(ord.price).toFixed(2)} USD) en Bóveda Legacy por caída de rango. Permanecerá ACTIVA en Binance Spot (GTC).`
+          `[Legacy Vault Archiver] 🏛️ Archivando orden de VENTA Nivel ${ord.gridLevelId} ($${new Decimal(ord.price).toFixed(2)} USD) en Bóveda Legacy (CostFloor: $${currentCostFloor.toFixed(2)}). Permanecerá ACTIVA en Binance Spot (GTC).`
         );
         await repository.createLegacyOrder({
           exchangeId: ord.exchangeId,
-          symbol: ord.symbol,
+          symbol,
           side: OrderSide.SELL,
           price: new Decimal(ord.price),
           amount: new Decimal(ord.amount),
+          costBasis: wacTracker.getAvgCostUsd() > 0 ? new Decimal(wacTracker.getAvgCostUsd()) : undefined,
           originalGridLevelId: ord.gridLevelId,
           status: OrderStatus.OPEN,
         });
         await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
-      } else {
-        if (ord.exchangeId) {
-          try {
-            await exchangeAdapter.cancelOrder(ord.exchangeId, symbol);
-          } catch (err) {
-            // Ignorar error si ya estaba cancelada
-          }
-        }
-        await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
       }
+    }
+
+    for (const ord of toCancel) {
+      if (ord.exchangeId) {
+        try {
+          await exchangeAdapter.cancelOrder(ord.exchangeId, symbol);
+        } catch (err) {
+          // Ignorar error si ya estaba cancelada
+        }
+      }
+      await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
     }
 
     // Re-consultar saldos libres reales en Binance tras cancelar/archivar órdenes
@@ -241,17 +270,18 @@ async function main() {
       }
     }
 
-    const rebalanced = gridManager.adjustToVolatility(
-      newAtr,
-      centerPrice,
-      env.ATR_MULTIPLIER,
-      env.MIN_GRID_RANGE_USD.toNumber(),
-      env.MAX_GRID_RANGE_USD.toNumber()
-    );
-
-    // Generar grilla activa fresca y simétrica en torno a centerPrice
+    // Generar grilla activa fresca y simétrica en torno a centerPrice (con Blindaje Cost-Floor)
     const newSeedPlans = gridManager.generateSeedOrders(centerPrice, [], liveUsdtFree, liveBtcFree);
+    let placedRebalanceCount = 0;
     for (const plan of newSeedPlans) {
+      if (plan.side === 'sell') {
+        const costCheck = wacTracker.checkSellPrice(plan.price);
+        if (!costCheck.allowed) {
+          console.warn(costCheck.reason);
+          continue;
+        }
+      }
+
       try {
         const createdOrder = await exchangeAdapter.createOrder({
           symbol,
@@ -272,6 +302,7 @@ async function main() {
           gridLevelId: plan.levelIndex,
           status: OrderStatus.OPEN,
         });
+        placedRebalanceCount++;
       } catch (err: any) {
         if (isInsufficientFundsError(err)) {
           console.warn(`[Rebalance Insufficient Funds Alert] 🚨 Binance rechazó orden re-sembrada por saldo insuficiente (-2010).`);
@@ -281,7 +312,7 @@ async function main() {
       }
     }
 
-    console.log(`[Rebalance Complete] ✨ Grilla Re-ajustada: Nuevo rango $${rebalanced.newLowerPrice.toFixed(2)} - $${rebalanced.newUpperPrice.toFixed(2)} USD (${newSeedPlans.length} órdenes activas re-sembradas limpicamente).\n`);
+    console.log(`[Rebalance Complete] ✨ Grilla Re-ajustada: Nuevo rango $${rebalanced.newLowerPrice.toFixed(2)} - $${rebalanced.newUpperPrice.toFixed(2)} USD (${placedRebalanceCount}/${newSeedPlans.length} órdenes activas re-sembradas | ${toArchiveLegacy.length} archivadas en Legacy).\n`);
   };
 
   // Si DRY_RUN === false (Ejecución real en Binance Spot), conectar WebSocket privado watchOrders()
@@ -350,6 +381,8 @@ async function main() {
         const stepSize = gridManager.getStepSize();
         const legacyGrossProfit = stepSize.times(new Decimal(event.amount));
         const legacyNetProfitUsd = Decimal.max(0.005, legacyGrossProfit.minus(feeUsd));
+
+        wacTracker.applyFill('SELL', event.price, event.amount, feeUsd);
 
         await notifier.notifyLegacyOrderExecution({
           symbol,
@@ -440,12 +473,32 @@ async function main() {
       );
     }
 
+    // Actualizar WAC Tracker en vivo con el fill ejecutado
+    const fillNotionalUsd = Number(event.amount) * Number(event.price);
+    const liveFeeUsd = convertFeeToUsd(
+      event.fee?.cost ? Number(event.fee.cost) : undefined,
+      event.fee?.currency,
+      Number(event.price),
+      550,
+      fillNotionalUsd
+    );
+    wacTracker.applyFill(event.side, event.price, event.amount, liveFeeUsd);
+
     const flipPlan = gridManager.handleOrderFill(event);
     if (flipPlan) {
       // Si el cortacircuitos está activo y la contra-orden es una COMPRA, frenar
       if (flipPlan.side === 'buy' && circuitBreaker.getStatus().isTripped) {
         console.warn(`[CircuitBreaker] 🛑 Contra-orden de COMPRA (Flip) bloqueada por Cortacircuitos activo.`);
         return;
+      }
+
+      // Cost-Floor Guard sobre contra-orden de VENTA (Flip)
+      if (flipPlan.side === 'sell') {
+        const flipCostCheck = wacTracker.checkSellPrice(flipPlan.price);
+        if (!flipCostCheck.allowed) {
+          console.warn(flipCostCheck.reason);
+          return;
+        }
       }
 
       try {
@@ -516,6 +569,14 @@ async function main() {
       if (!riskCheck.valid) {
         console.warn(`[Risk Guard Alert] Orden de siembra rechazada: ${riskCheck.reason}`);
         continue;
+      }
+
+      if (plan.side === 'sell') {
+        const seedCostCheck = wacTracker.checkSellPrice(plan.price);
+        if (!seedCostCheck.allowed) {
+          console.warn(seedCostCheck.reason);
+          continue;
+        }
       }
 
       try {

@@ -71,6 +71,11 @@ export const EnvSchema = z.object({
     .default('false'),
   REGIME_THRESHOLD_PCT: z.coerce.number().default(1.09),
 
+  // Blindaje Universal de Costo (Cost-Floor Guard & WAC Inicial)
+  MIN_SELL_MARGIN_PCT: z.coerce.number().default(0.004),
+  INITIAL_BTC_QTY: z.coerce.number().default(0),
+  INITIAL_BTC_AVG_COST: z.coerce.number().default(0),
+
   // Parámetros de Riesgo y Blindaje de Capital
   MAX_ORDER_VALUE_USD: z
     .string()

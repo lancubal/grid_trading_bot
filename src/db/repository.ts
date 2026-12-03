@@ -237,6 +237,45 @@ export class StateRepository {
   }
 
   /**
+   * Obtiene todas las órdenes ejecutadas (Grilla + Legacy) para hidratar el Costo Promedio Ponderado (WAC)
+   */
+  public async getAllFilledTradesForWac() {
+    const [gridFills, legacyFills] = await Promise.all([
+      this.prisma.order.findMany({
+        where: { status: OrderStatus.FILLED },
+        orderBy: { updatedAt: 'asc' },
+        select: { id: true, side: true, price: true, amount: true, fee: true, feeCurrency: true, feeCost: true, updatedAt: true },
+      }),
+      this.prisma.legacyOrder.findMany({
+        where: { status: OrderStatus.FILLED },
+        orderBy: { updatedAt: 'asc' },
+        select: { id: true, side: true, price: true, amount: true, fee: true, feeCurrency: true, feeCost: true, updatedAt: true },
+      }),
+    ]);
+
+    return [
+      ...gridFills.map((o) => ({
+        id: o.id,
+        timestamp: o.updatedAt.getTime(),
+        isBuyer: o.side === OrderSide.BUY,
+        price: Number(o.price),
+        qty: Number(o.amount),
+        commission: o.feeCost ? Number(o.feeCost) : (o.fee ? Number(o.fee) : undefined),
+        commissionAsset: o.feeCurrency || undefined,
+      })),
+      ...legacyFills.map((o) => ({
+        id: o.id,
+        timestamp: o.updatedAt.getTime(),
+        isBuyer: o.side === OrderSide.BUY,
+        price: Number(o.price),
+        qty: Number(o.amount),
+        commission: o.feeCost ? Number(o.feeCost) : (o.fee ? Number(o.fee) : undefined),
+        commissionAsset: o.feeCurrency || undefined,
+      })),
+    ].sort((a, b) => a.timestamp - b.timestamp);
+  }
+
+  /**
    * Obtiene las órdenes ejecutadas (FILLED) en un rango de fechas
    */
   public async getOrdersFilledInDateRange(startDate: Date, endDate: Date) {
