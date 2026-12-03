@@ -85,7 +85,7 @@ export class LocalMatchingEngine {
         cost: new Decimal(0.000125),
       },
       timestamp: Date.now(),
-      gridLevel: dbOrder.gridLevelId,
+      gridLevel: dbOrder.gridLevelId ?? undefined,
     };
 
     // Emitir eventos ORDER_FILLED y order:filled para activar el Flip en la grilla

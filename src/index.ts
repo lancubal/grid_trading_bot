@@ -19,6 +19,11 @@ import { AutoBnbFeeManager } from './core/autoBnbFeeManager';
 import { WacTracker, classifyRebalanceOrders, convertFeeToUsd } from './core/wacTracker';
 import { RebalanceGuard, RebalanceTriggerSource } from './core/rebalanceGuard';
 import { computeEffectiveGridCapital } from './core/compoundingPolicy';
+import {
+  OrderReconciler,
+  createCcxtTradeFetcher,
+  createPrismaReconcilerRepository,
+} from './core/orderReconciler';
 import { setupDailyReportCron } from './cron/dailyReport';
 import { OHLCV } from './backtest/backtester';
 
@@ -281,7 +286,7 @@ async function main() {
           price: new Decimal(ord.price),
           amount: new Decimal(ord.amount),
           costBasis: wacTracker.getAvgCostUsd() > 0 ? new Decimal(wacTracker.getAvgCostUsd()) : undefined,
-          originalGridLevelId: ord.gridLevelId,
+          originalGridLevelId: ord.gridLevelId ?? undefined,
           status: OrderStatus.OPEN,
         });
         await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
@@ -443,7 +448,7 @@ async function main() {
 
       const existingOrder = await repository.getOrderByExchangeId(event.id);
       if (existingOrder) {
-        if (event.gridLevel === undefined) {
+        if (event.gridLevel === undefined && existingOrder.gridLevelId !== null) {
           event.gridLevel = existingOrder.gridLevelId;
         }
         if (existingOrder.status === OrderStatus.FILLED) {
@@ -674,6 +679,30 @@ async function main() {
 
   await volatilityEngine.start(symbol, env.ATR_TIMEFRAME, env.ATR_PERIOD);
 
+  // 10.5 Reconciliador Automático de Órdenes Ejecutadas (Prevención de fills perdidos por caídas de WS/reinicios)
+  let orderReconciler: OrderReconciler | null = null;
+  if (!env.DRY_RUN && env.EXCHANGE_API_KEY && env.EXCHANGE_API_SECRET) {
+    try {
+      const ccxt = await import('ccxt');
+      const reconcilerClient = new ccxt.default.binance({
+        apiKey: env.EXCHANGE_API_KEY,
+        secret: env.EXCHANGE_API_SECRET,
+        enableRateLimit: true,
+        options: { adjustForTimeDifference: true },
+      });
+      orderReconciler = new OrderReconciler(
+        createCcxtTradeFetcher(reconcilerClient),
+        createPrismaReconcilerRepository(repository.getPrismaClient()),
+        wacTracker
+      );
+      await orderReconciler.reconcile(symbol, 550);
+      orderReconciler.startPeriodic(symbol, 30);
+      console.log('[RECONCILER] 🔄 Reconciliador automático de órdenes activado (arranque + cada 30m).');
+    } catch (err: any) {
+      console.warn('[RECONCILER Warning] No se pudo iniciar reconciliación inicial:', err.message || err);
+    }
+  }
+
   // 11. Bucle de Tickers de Mercado en Vivo con Monitoreo Periódico de Autodefensa, Cortacircuitos y Recentrado Out-of-Bounds
   console.log('====================================================');
   console.log('🟢 BOT OPERANDO EN TIEMPO REAL CON RECENTRADO DINÁMICO OUT-OF-BOUNDS');
@@ -876,6 +905,9 @@ async function main() {
     console.log(`\n[Shutdown] Recibida señal ${signal}. Cerrando bot de forma graciosa...`);
     clearInterval(tickerInterval);
     volatilityEngine.stop();
+    if (orderReconciler) {
+      orderReconciler.stop();
+    }
     if (exchangeStreams) {
       await exchangeStreams.close();
     }

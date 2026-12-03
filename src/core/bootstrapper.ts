@@ -130,7 +130,7 @@ export class Bootstrapper {
               remaining: new Decimal(0),
               status: 'closed',
               timestamp: Date.now(),
-              gridLevel: dbOrder.gridLevelId,
+              gridLevel: dbOrder.gridLevelId ?? undefined,
             });
 
             if (flipPlan) {

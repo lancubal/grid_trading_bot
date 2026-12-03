@@ -67,7 +67,7 @@ export class StateRepository {
     side: OrderSide;
     price: Decimal;
     amount: Decimal;
-    gridLevelId: number;
+    gridLevelId?: number | null;
     status?: OrderStatus;
     fee?: Decimal;
     feeCurrency?: string;
@@ -80,7 +80,7 @@ export class StateRepository {
         side: data.side,
         price: new Decimal(data.price),
         amount: new Decimal(data.amount),
-        gridLevelId: data.gridLevelId,
+        gridLevelId: data.gridLevelId ?? null,
         status: data.status ?? OrderStatus.PENDING,
         fee: data.fee ? new Decimal(data.fee) : undefined,
         feeCurrency: data.feeCurrency,
@@ -315,6 +315,10 @@ export class StateRepository {
     return this.prisma.legacyOrder.findUnique({
       where: { exchangeId },
     });
+  }
+
+  public getPrismaClient(): PrismaClient {
+    return this.prisma;
   }
 
   public async disconnect(): Promise<void> {
