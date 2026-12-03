@@ -39,8 +39,8 @@ model Order {
   feeCurrency String?
   feeCost     Decimal?    @db.Decimal(18, 8)
   status      OrderStatus @default(PENDING)
-  gridLevelId Int
-  gridLevel   GridLevel   @relation(fields: [gridLevelId], references: [levelIndex])
+  gridLevelId Int?
+  gridLevel   GridLevel?  @relation(fields: [gridLevelId], references: [levelIndex])
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
 }

@@ -34,7 +34,7 @@ export interface RebalanceOrderCandidate {
   side: 'BUY' | 'SELL' | string;
   price: number | Decimal;
   amount: number | Decimal;
-  gridLevelId?: number;
+  gridLevelId?: number | null;
 }
 
 export interface RebalanceSellDecision {

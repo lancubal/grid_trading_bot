@@ -281,7 +281,7 @@ async function main() {
           price: new Decimal(ord.price),
           amount: new Decimal(ord.amount),
           costBasis: wacTracker.getAvgCostUsd() > 0 ? new Decimal(wacTracker.getAvgCostUsd()) : undefined,
-          originalGridLevelId: ord.gridLevelId,
+          originalGridLevelId: ord.gridLevelId ?? undefined,
           status: OrderStatus.OPEN,
         });
         await repository.updateOrderStatusById(ord.id, OrderStatus.CANCELED);
@@ -443,7 +443,7 @@ async function main() {
 
       const existingOrder = await repository.getOrderByExchangeId(event.id);
       if (existingOrder) {
-        if (event.gridLevel === undefined) {
+        if (event.gridLevel === undefined && existingOrder.gridLevelId !== null) {
           event.gridLevel = existingOrder.gridLevelId;
         }
         if (existingOrder.status === OrderStatus.FILLED) {
