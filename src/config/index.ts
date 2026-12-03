@@ -44,11 +44,15 @@ export const EnvSchema = z.object({
   PRICE_DRIFT_LOWER_THRESHOLD: z.coerce.number().default(0.15),
   PRICE_DRIFT_COOLDOWN_MINS: z.coerce.number().int().default(38),
 
-  // Grilla Asimétrica & Compounding Continuo
+  // Grilla Asimétrica & Compounding Seguro (congelado por defecto hasta validar WAC en producción)
+  ENABLE_COMPOUNDING: z
+    .string()
+    .transform((val) => val.toLowerCase() === 'true')
+    .default('false'),
   ENABLE_CONTINUOUS_COMPOUNDING: z
     .string()
     .transform((val) => val.toLowerCase() === 'true')
-    .default('true'),
+    .default('false'),
   TAKE_PROFIT_MULTIPLIER: z.coerce.number().default(1.8),
   BUY_CAPITAL_WEIGHT: z.coerce.number().default(0.52),
 

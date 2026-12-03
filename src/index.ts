@@ -18,6 +18,7 @@ import { PriceDriftGuard } from './core/priceDriftGuard';
 import { AutoBnbFeeManager } from './core/autoBnbFeeManager';
 import { WacTracker, classifyRebalanceOrders, convertFeeToUsd } from './core/wacTracker';
 import { RebalanceGuard, RebalanceTriggerSource } from './core/rebalanceGuard';
+import { computeEffectiveGridCapital } from './core/compoundingPolicy';
 import { setupDailyReportCron } from './cron/dailyReport';
 import { OHLCV } from './backtest/backtester';
 
@@ -476,17 +477,25 @@ async function main() {
       const feeUsd = event.fee?.cost ? new Decimal(event.fee.cost) : grossProfit.times(0.001);
       netProfitUsd = Decimal.max(0.005, grossProfit.minus(feeUsd));
 
-      // AUTO-COMPOUNDING INMEDIATO:
-      // Reinvertir el profit neto directamente en el capital de trabajo de la grilla (GRID_INVESTMENT).
-      // NO toca LIFETIME_ALLOCATION_USD (Inyección Base), de modo que la inyección base permanece intacta.
-      try {
-        const currentInvestment = gridManager.getConfig().investment;
-        const newInvestment = currentInvestment.plus(netProfitUsd);
-        gridManager.updateInvestment(newInvestment);
-        await repository.setBotConfig('GRID_INVESTMENT', newInvestment.toFixed(2));
-        console.log(`[Auto-Compounding] 📈 Profit reinvertido: +$${netProfitUsd.toFixed(4)} USD. Nuevo GRID_INVESTMENT: $${newInvestment.toFixed(2)} USD`);
-      } catch (err: any) {
-        console.warn('[Auto-Compounding Warning] No se pudo actualizar GRID_INVESTMENT tras venta:', err.message || err);
+      // AUTO-COMPOUNDING SEGURO:
+      // Solo se ejecuta si ENABLE_COMPOUNDING="true" y usando estrictamente el profit neto real (WAC) positivo.
+      if (env.ENABLE_COMPOUNDING) {
+        try {
+          const baseInjectedStr = await repository.getBotConfig('LIFETIME_ALLOCATION_USD');
+          const baseCapital = baseInjectedStr ? new Decimal(baseInjectedStr) : env.GRID_INVESTMENT;
+          const newInvestment = computeEffectiveGridCapital(
+            baseCapital,
+            wacTracker.getRealizedPnLNetUsd(),
+            true
+          );
+          if (!newInvestment.equals(gridManager.getConfig().investment)) {
+            gridManager.updateInvestment(newInvestment);
+            await repository.setBotConfig('GRID_INVESTMENT', newInvestment.toFixed(2));
+            console.log(`[Auto-Compounding WAC] 📈 Capital efectivo actualizado: $${newInvestment.toFixed(2)} USD (WAC Net PnL: $${wacTracker.getRealizedPnLNetUsd().toFixed(2)})`);
+          }
+        } catch (err: any) {
+          console.warn('[Auto-Compounding Warning] No se pudo actualizar GRID_INVESTMENT tras venta:', err.message || err);
+        }
       }
     }
 
