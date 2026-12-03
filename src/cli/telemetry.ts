@@ -197,7 +197,7 @@ export async function runTelemetry(isWatch: boolean = false, args: string[] = []
       `📊 ${bold('PNL FLOTANTE REAL:')} ${floatingFmt} ${gray(`(Avg Cost BTC: $${eq.avgBtcCostUsd.toFixed(2)})`)}  │  ⚖️ ${bold('DRIFT:')} ${driftFmt}`
     );
     console.log(
-      `🏛️ ${bold('BOOK VALUE:')} ${cyan('$' + eq.systemBookValueUsd.toFixed(2) + ' USD')}  │  🎯 ${bold('RETORNO DE CICLO:')} ${yellow(cycleRangeStr)}`
+      `🏛️ ${bold('BOOK VALUE:')} ${cyan('$' + eq.systemBookValueUsd.toFixed(2) + ' USD')}  │  🎯 ${bold('RETORNO DE CICLO (BREAKEVEN):')} ${yellow(eq.portfolioBreakevenLabel)}`
     );
     console.log(
       `📅 ${bold('FILTRO:')} ${cyan('[' + periodLabel + ']')}   │  📊 ${bold('VOLUMEN:')} $${totalPeriodVolume.toFixed(0)} USD  │  🔢 ${bold('TRADES:')} ${totalPeriodTrades}`

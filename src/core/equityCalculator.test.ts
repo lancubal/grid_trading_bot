@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { computeWacEquityMetrics } from './equityCalculator';
+import { computeWacEquityMetrics, calculatePortfolioBreakevenBtc } from './equityCalculator';
 import { WacTradeInput } from './wacTracker';
 
 describe('equityCalculator - Phase 4 Real WAC Accounting & Reconciliation Tests', () => {
@@ -85,5 +85,25 @@ describe('equityCalculator - Phase 4 Real WAC Accounting & Reconciliation Tests'
 
     expect(res.reconciliationDriftUsd).toBeCloseTo(-20, 2);
     expect(res.hasReconciliationDriftAlert).toBe(true);
+  });
+
+  it('debe calcular el Breakeven Real de Cartera con los valores exactos de hoy y manejar casos borde', () => {
+    // ($15,277.67 - $149.38 - $26.05) / 0.23193 = $65,115.51
+    const target = calculatePortfolioBreakevenBtc(15277.67, 149.38, 26.05, 0.23193);
+    expect(target.status).toBe('TARGET');
+    expect(target.priceUsd).toBeCloseTo(65115.51, 1);
+    expect(target.label).toBe('$65,116 USD');
+
+    // Caso borde: numerador <= 0 (ya alcanzado solo con USDT + BNB)
+    const reached = calculatePortfolioBreakevenBtc(10000, 10500, 50, 0.1);
+    expect(reached.status).toBe('REACHED');
+    expect(reached.priceUsd).toBe(0);
+    expect(reached.label).toBe('Alcanzado');
+
+    // Caso borde: BTC_total <= 0
+    const noBtc = calculatePortfolioBreakevenBtc(15000, 12000, 20, 0);
+    expect(noBtc.status).toBe('NA');
+    expect(noBtc.priceUsd).toBeNull();
+    expect(noBtc.label).toBe('N/A');
   });
 });

@@ -6,6 +6,7 @@ import {
   evaluateSellAgainstCostFloor,
   classifyRebalanceOrders,
   computeWacState,
+  resolveCostGuardedSell,
 } from './wacTracker';
 import { GridManager } from './gridManager';
 
@@ -105,5 +106,48 @@ describe('WacTracker & Cost-Floor Guard - Phase 1 Tests', () => {
     tracker.applyFill('BUY', 50000, 0.15, 5);
     expect(tracker.getBtcQty()).toBeCloseTo(0.3, 6);
     expect(tracker.getAvgCostUsd()).toBeCloseTo(60000, 2);
+  });
+
+  it('debe derivar a LegacyVault (>= costFloor) en vez de descartar cuando una compra bajo WAC genera venta bajo costo', () => {
+    // WAC actual = $54,280.53 -> costFloor (+0.4%) = $54,497.65
+    // Spot actual = $51,800, compra ejecutada @ $51,800 genera espejo SELL @ $52,700 (< costFloor)
+    const resolution = resolveCostGuardedSell({
+      targetPrice: 52700,
+      amount: 0.015,
+      avgCostUsd: 54280.53,
+      spotPrice: 51800,
+      minSellMarginPct: 0.004,
+      existingSellPrices: [54500], // colisiona con $54,497.65 (dentro de ±$50)
+    });
+
+    expect(resolution.action).toBe('ROUTE_TO_LEGACY');
+    expect(resolution.finalPrice).toBeGreaterThanOrEqual(resolution.costFloor);
+    expect(resolution.finalPrice).toBeGreaterThan(54550); // escalonado para no colisionar con $54,500
+    expect(resolution.logMessage).toContain('[COST-GUARD]');
+    expect(resolution.logMessage).toContain('LegacyVault');
+  });
+
+  it('nunca debe colocar una LIMIT SELL por debajo del spotPrice aunque spotPrice ya haya superado costFloor', () => {
+    // WAC = $54,000 -> costFloor = $54,216, pero spotPrice subió a $56,000
+    // Evitar ejecución taker inmediata: finalPrice >= spotPrice * 1.005 ($56,280)
+    const resBelowCost = resolveCostGuardedSell({
+      targetPrice: 53800,
+      amount: 0.01,
+      avgCostUsd: 54000,
+      spotPrice: 56000,
+      minSellMarginPct: 0.004,
+    });
+    expect(resBelowCost.action).toBe('ROUTE_TO_LEGACY');
+    expect(resBelowCost.finalPrice).toBeGreaterThanOrEqual(56000 * 1.005);
+
+    const resAboveCostBelowSpot = resolveCostGuardedSell({
+      targetPrice: 55000,
+      amount: 0.01,
+      avgCostUsd: 54000,
+      spotPrice: 56000,
+      minSellMarginPct: 0.004,
+    });
+    expect(resAboveCostBelowSpot.action).toBe('PLACE_GRID');
+    expect(resAboveCostBelowSpot.finalPrice).toBeGreaterThanOrEqual(56000 * 1.005);
   });
 });

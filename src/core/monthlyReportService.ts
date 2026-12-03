@@ -24,6 +24,17 @@ const MONTH_NAMES = [
 ];
 
 /**
+ * Calcula el ROI % mensual de forma segura sobre una base operativa positiva.
+ * Evita porcentajes absurdos o divisiones por cero si la base es <= 0.
+ */
+export function computeMonthlyRoiPct(netProfitUsd: number, capitalBaseUsd: number): number {
+  if (!Number.isFinite(capitalBaseUsd) || capitalBaseUsd <= 0) {
+    return 0;
+  }
+  return Number(((netProfitUsd / capitalBaseUsd) * 100).toFixed(2));
+}
+
+/**
  * Calcula la ganancia neta realizada mensual usando Costo Promedio Ponderado (WAC) continuo
  * y conversión real de fees (USDT / BTC / BNB) a USD, registrando ganancias y pérdidas realizadas.
  */
@@ -216,11 +227,17 @@ export async function syncAndFetchMonthlyReports(
     };
 
     const monthName = MONTH_NAMES[m - 1] || `Mes ${m}`;
-    const startingCapital = Number(runningStartingCapital.toFixed(2));
-    const injectedThisMonth = isCurrent ? Math.max(0, currentInjectedCapital - startingCapital) : 0;
-    const baseOperating = startingCapital + injectedThisMonth;
-    // El ROI % mensual se calcula exactamente sobre `startingCapital`, coincidiendo con el texto `s/ $startingCapital`
-    const roiPercent = startingCapital > 0 ? Number(((st.netProfitUsd / startingCapital) * 100).toFixed(2)) : 0;
+    // Evitar denominadores negativos si pérdidas previas superaron el seed inicial; usar capital inyectado como piso
+    const safeStartingCapital =
+      runningStartingCapital > 0
+        ? Number(runningStartingCapital.toFixed(2))
+        : Number(Math.max(0, currentInjectedCapital).toFixed(2));
+    const startingCapital = isCurrent
+      ? Number(Math.max(safeStartingCapital, currentInjectedCapital).toFixed(2))
+      : safeStartingCapital;
+    const injectedThisMonth = isCurrent ? Math.max(0, currentInjectedCapital - safeStartingCapital) : 0;
+    const baseOperating = startingCapital;
+    const roiPercent = computeMonthlyRoiPct(st.netProfitUsd, startingCapital);
     const closingCapital = Number((baseOperating + st.netProfitUsd).toFixed(2));
 
     // Guardar o actualizar en la tabla MonthlyReport de PostgreSQL

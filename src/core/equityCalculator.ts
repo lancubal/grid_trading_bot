@@ -38,6 +38,8 @@ export interface EquitySummary {
   marketValuationDeltaUsd: number;
   marketValuationDeltaPct: number;
   btcBreakEvenPrice: number;
+  portfolioBreakevenBtcPrice: number | null;
+  portfolioBreakevenLabel: string;
   totalAccountReturnUsd: number;
   totalAccountReturnPct: number;
   compoundingRunRatePct: number;
@@ -55,6 +57,34 @@ export interface WacEquityComputationInput {
   spotBnbPrice: number;
   initialBtcQty?: number;
   initialBtcAvgCost?: number;
+}
+
+export interface PortfolioBreakevenResult {
+  status: 'TARGET' | 'REACHED' | 'NA';
+  priceUsd: number | null;
+  label: string;
+}
+
+/**
+ * Calcula el precio real de BTC al que el saldo total de la cartera iguala el Capital Inyectado:
+ * BreakevenBTC = (CapitalInyectado - USDT_total - BNB_usd) / BTC_total
+ */
+export function calculatePortfolioBreakevenBtc(
+  injectedCapitalUsd: number,
+  usdtTotalUsd: number,
+  bnbValueUsd: number,
+  btcTotal: number
+): PortfolioBreakevenResult {
+  const numerator = injectedCapitalUsd - usdtTotalUsd - bnbValueUsd;
+  if (numerator <= 0) {
+    return { status: 'REACHED', priceUsd: 0, label: 'Alcanzado' };
+  }
+  if (!Number.isFinite(btcTotal) || btcTotal <= 0.00001) {
+    return { status: 'NA', priceUsd: null, label: 'N/A' };
+  }
+  const priceUsd = Number((numerator / btcTotal).toFixed(2));
+  const label = `$${Math.round(priceUsd).toLocaleString('en-US')} USD`;
+  return { status: 'TARGET', priceUsd, label };
 }
 
 /**
@@ -290,11 +320,14 @@ export async function calculateAccountEquity(
     ? Number(((marketValuationDeltaUsd / systemBookValueUsd) * 100).toFixed(2))
     : 0;
 
-  // Precio de Equilibrio (Break-Even BTC Spot):
-  // Precio al que debe cotizar BTC para que el Saldo Físico en Binance iguale al Book Value del Sistema
-  const btcBreakEvenPrice = btcTotal > 0.00001
-    ? Math.max(0, Number(((systemBookValueUsd - usdtTotal - bnbValueUsd) / btcTotal).toFixed(2)))
-    : spotBtcPrice;
+  // Precio de Equilibrio Real de Cartera (Breakeven BTC sobre Capital Inyectado)
+  const portfolioBreakeven = calculatePortfolioBreakevenBtc(
+    injectedBaseCapital,
+    usdtTotal,
+    bnbValueUsd,
+    btcTotal
+  );
+  const btcBreakEvenPrice = portfolioBreakeven.priceUsd ?? spotBtcPrice;
 
   const totalAccountReturnUsd = Number((totalEquityUsd - injectedBaseCapital).toFixed(2));
   const totalAccountReturnPct = injectedBaseCapital > 0
@@ -342,6 +375,8 @@ export async function calculateAccountEquity(
     marketValuationDeltaUsd,
     marketValuationDeltaPct,
     btcBreakEvenPrice,
+    portfolioBreakevenBtcPrice: portfolioBreakeven.priceUsd,
+    portfolioBreakevenLabel: portfolioBreakeven.label,
     totalAccountReturnUsd,
     totalAccountReturnPct,
     compoundingRunRatePct,
